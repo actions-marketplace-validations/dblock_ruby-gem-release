@@ -1,6 +1,6 @@
 # Testing Custom Workflows
 
-Test your release setup by running your real release tasks against the installed gem. A focused spec can check one custom object or callback; a throwaway project catches problems across the whole release.
+Run your real release tasks in a throwaway project, without publishing anything.
 
 ## Isolate the Release
 
@@ -33,10 +33,17 @@ The [complete spec](../examples/lifecycle_hooks/spec/release_spec.rb) uses the [
 - `project.write(path, content)` creates a file.
 - `project.commit!` commits fixture changes and pushes them to the local `origin`.
 - `project.release!` runs every release step, from capture to success, each in its own Rake process. It skips your test suite so the spec does not run itself; pass `test_task: 'verify_release'` to run a fixture check after resolution.
-- `project.run_task('release:prepare')` runs one task.
+- `project.run_task('release:prepare')` runs one task in its own process, and returns its standard output.
+- `project.close` ends the Rake process that `run_task` starts. `with_release_project` calls it, so call it only if you create a `ReleaseTestProject` yourself.
 - `project.git(...)` and `project.remote_file(ref, path)` inspect the result.
 
 Child processes keep Ruby and Bundler paths but not Actions variables, credentials, Git overrides, or outer release state. Add inputs with `project.environment`. The helper uses the currently loaded release gem and bundle.
+
+To save time, `run_task` starts `bundle exec rake` once for each project, and forks that process for each task. The Rakefile is loaded again for every task, so a missing `require` still fails. A new `bundle exec rake` starts when the Gemfile, its lockfile, the directory, or a variable such as `PATH` or `LANG` changes. Other files and variables that the Gemfile reads are not compared; call `project.close` after changing them.
+
+Each task gets its own `bundle exec rake` when `BUNDLE_GEMFILE` is inside the project, when `project.environment` sets `RUBYOPT`, and where Ruby cannot fork, as on Windows and JRuby.
+
+`run_task` returns when the task ends, without waiting for the output of processes that the task leaves in the background.
 
 ## Copy Fixture Files
 
@@ -82,7 +89,7 @@ project.configure_workflow(
 )
 ```
 
-`configure_workflow` writes only the fixture's Rakefile. It loads your file, calls your builder with the helper's local `Provider`, `Destination`, and `Hosting` adapters, and calls `install_tasks`. `release!` and `run_task` still run the real tasks.
+`configure_workflow` writes only the fixture's Rakefile. It loads your file, calls your builder with the helper's local `Provider`, `SimulatedRegistry`, and `SimulatedReleaseHost` adapters, and calls `install_tasks`. `release!` and `run_task` still run the real tasks.
 
 `require:` is a path inside the checkout, with or without `.rb`; absolute paths, Git metadata, and paths that leave the checkout are rejected. `builder:` must be a constant and method, such as `MyProject::Release.workflow`, not arbitrary Ruby. Invalid arguments fail before the Rakefile changes.
 
@@ -95,17 +102,44 @@ project.write('Rakefile', <<~RUBY)
 
   ProjectReleaseWorkflow.build(
     provider: RubyGemRelease::RSpec::Provider.new,
-    destination: RubyGemRelease::RSpec::Destination.new(failure: 'Publication rejected'),
-    hosting: RubyGemRelease::RSpec::Hosting.new
+    publisher: RubyGemRelease::RSpec::SimulatedRegistry.new(failure: 'Publication rejected'),
+    host: RubyGemRelease::RSpec::SimulatedReleaseHost.new
   ).install_tasks
 RUBY
 ```
 
 - `Provider` passes exported values and failed-task details between fixture processes.
-- `Destination` and `Hosting` copy the exact built gem to `registry/VERSION.gem` and `hosting/VERSION.gem` under `RELEASE_DATA_DIR`, without authentication or network calls. A repeat accepts an identical gem and rejects a different checksum.
+- `SimulatedRegistry` and `SimulatedReleaseHost` copy the exact built gem to `registry/VERSION.gem` and `hosting/VERSION.gem` under `RELEASE_DATA_DIR`, without authentication or network calls. A repeat accepts an identical gem and rejects a different checksum.
+- `SimulatedReleaseHost` also copies configured [release assets](assets.md) and their inventory to `hosting/assets/`, accepting identical copies and rejecting different ones.
+- A [generated SBOM](assets.md#generated-sbom) takes its versions from the lockfile, so copy or write `Gemfile.lock` into the fixture.
 - Pass `failure: 'Publication rejected'` to either adapter to simulate a failure.
 
 These adapters are not a sandbox; custom callbacks can still reach the network. Keep all Git remotes local, replace every external publication step, and never trigger a publishing Actions workflow from these specs.
+
+## Local Downloads
+
+For [downloads](download.md), pass `RubyGemRelease::RSpec::DownloadSource` as the `fetcher:` of `RubyGemRelease::Downloads`, so no request reaches GitHub or the web:
+
+```ruby
+RubyGemRelease::Downloads.new(
+  [RubyGemRelease::Download::Artifact.new(name: 'binary-*', into: 'pkg/binaries')],
+  fetcher: RubyGemRelease::RSpec::DownloadSource.new(artifacts: { 'binary-linux' => { 'example-linux' => "binary\n" } })
+)
+```
+
+`artifacts:` maps artifact names to the files in their ZIP, `releases:` maps tags to asset names and contents, and `urls:` maps URLs to contents. Each request is appended to `downloads/requests.jsonl` under `RELEASE_DATA_DIR`, and `requests` returns them.
+
+## Local Release Notes
+
+For [`GitHubReleaseNotes`](changelogs.md#github-release-notes), pass `RubyGemRelease::RSpec::ReleaseNotesAPI` as its `api:`, so no request reaches GitHub:
+
+```ruby
+RubyGemRelease::Changelog::GitHubReleaseNotes.new(
+  api: RubyGemRelease::RSpec::ReleaseNotesAPI.new(body: "## What's Changed\n\n* Add a feature by @dev in #7\n")
+)
+```
+
+It answers every request with `body:` and appends each request to `release-notes/requests.jsonl` under `RELEASE_DATA_DIR`. `requests` returns them, so a spec can check that preparation asked once with the expected tags and commit. Pass `failure: 'Forbidden'` to simulate an API error.
 
 ## Check Project-Specific Behavior
 

@@ -3,6 +3,7 @@
 require 'spec_helper'
 require 'ruby-gem-release/workflow/environment'
 require 'tmpdir'
+require 'json'
 
 RSpec.describe RubyGemRelease::Workflow::Environment do
   let(:directory) { Dir.mktmpdir }
@@ -43,6 +44,32 @@ RSpec.describe RubyGemRelease::Workflow::Environment do
     expect(File.read(environment_file)).to include("GEMSPEC_VERSION=1.2.3\n", "RELEASE_VERSION=2.0.0\n", "SOURCE_COMMIT=initial-commit\n")
   end
 
+  it 'rejects unknown attestation kinds at capture, as the reusable workflow passes them', :aggregate_failures do
+    ENV['INPUT_ATTESTATIONS'] = 'build-provenance'
+    expect { described_class.new.capture! }.not_to raise_error
+    ENV['INPUT_ATTESTATIONS'] = 'true'
+    expect { described_class.new.capture! }.to raise_error(ArgumentError, 'unknown attestation kinds: true; use build-provenance, sbom')
+  end
+
+  it 'refuses the sbom kind at capture when the workflow has no SBOM, before exporting anything', :aggregate_failures do
+    ENV['INPUT_ATTESTATIONS'] = 'build-provenance sbom'
+    expect { described_class.new.capture! }
+      .to raise_error(ArgumentError, 'attestations asks for sbom, but the release has no SBOM. Set sbom in rgr.json, or sbom: in the Rakefile.')
+    expect(File.exist?(environment_file) ? File.read(environment_file) : '').to eq('')
+    expect { described_class.new(sbom: :sbom).capture! }.not_to raise_error
+  end
+
+  it 'captures and resolves RubyGems prerelease versions and rejects SemVer prerelease syntax', :aggregate_failures do
+    File.write('version.rb', "VERSION = '1.3.0.rc1'\n")
+    ENV['INPUT_VERSION'] = '1.3.0.rc2'
+    described_class.new.capture!
+    File.write('version.rb', "VERSION = '1.3.0.rc2'\n")
+    described_class.new.resolve!
+    expect(File.read(environment_file)).to include("GEMSPEC_VERSION=1.3.0.rc1\n", "RELEASE_VERSION=1.3.0.rc2\n")
+    ENV['INPUT_VERSION'] = '1.3.0-rc.2'
+    expect { described_class.new.capture! }.to raise_error(ArgumentError, /RubyGems prerelease such as MAJOR.MINOR.PATCH.rc1/)
+  end
+
   it 'exports independent private state files for successive captures' do
     described_class.new.capture!
     first = File.readlines(environment_file, chomp: true).grep(/\ARELEASE_STATE_FILE=/).last.delete_prefix('RELEASE_STATE_FILE=')
@@ -60,11 +87,10 @@ RSpec.describe RubyGemRelease::Workflow::Environment do
     expect(git).to have_received(:timestamp).with('initial-commit')
   end
 
-  it 'preserves an explicitly supplied source timestamp without consulting Git timestamps' do
-    ENV['SOURCE_DATE_EPOCH'] = ' 1700000000 '
+  it 'replaces a supplied timestamp with the source commit timestamp' do
+    ENV['SOURCE_DATE_EPOCH'] = '1700000000'
     described_class.new.capture!
-    expect(File.read(environment_file)).to include("SOURCE_DATE_EPOCH=1700000000\n")
-    expect(git).not_to have_received(:timestamp)
+    expect(File.read(environment_file)).to include("SOURCE_DATE_EPOCH=1794054896\n")
   end
 
   it 'defaults the calendar date to UTC rather than the server timezone' do
@@ -129,6 +155,50 @@ RSpec.describe RubyGemRelease::Workflow::Environment do
     expect { described_class.new.capture! }.to raise_error(/default branch/)
   end
 
+  it 'captures from an explicitly allowed branch and checks that branch on the remote', :aggregate_failures do
+    ENV['GITHUB_REF'] = 'refs/heads/1-2-stable'
+    described_class.new(branches: %w[master 1-2-stable]).capture!
+    expect(RubyGemRelease::SourceControl::Git).to have_received(:new).with(branch: '1-2-stable', directory: directory)
+    expect(File.read(environment_file)).to include("GEMSPEC_VERSION=1.2.3\n")
+    ENV['GITHUB_REF'] = 'refs/heads/master'
+    described_class.new(branches: %w[master 1-2-stable]).capture!
+    expect(RubyGemRelease::SourceControl::Git).to have_received(:new).with(branch: nil, directory: directory)
+  end
+
+  it 'rejects branches that are not listed, including the default branch', :aggregate_failures do
+    expect { described_class.new(branches: ['1-2-stable']).capture! }.to raise_error(/explicitly allowed branch/)
+    ENV['GITHUB_REF'] = 'refs/heads/topic'
+    expect { described_class.new(branches: %w[master 1-2-stable]).capture! }.to raise_error(/explicitly allowed branch/)
+    expect(git).not_to have_received(:configure!)
+  end
+
+  context 'when a channel build follows a workflow run' do
+    let(:event_file) { File.join(directory, 'event.json') }
+    let(:build) { described_class.new(branches: %w[master 1-2-stable], channels: %w[next]) }
+
+    before do
+      File.write(event_file, JSON.generate('workflow_run' => { 'head_branch' => '1-2-stable' }))
+      ENV.update('GITHUB_EVENT_NAME' => 'workflow_run', 'GITHUB_EVENT_PATH' => event_file, 'INPUT_VERSION' => 'next')
+      allow(git).to receive_messages(tag_commit: nil, tag_commits: {})
+    end
+
+    it 'releases from the branch CI ran on, not the default branch of GITHUB_REF', :aggregate_failures do
+      build.capture!
+      expect(RubyGemRelease::SourceControl::Git).to have_received(:new).with(branch: '1-2-stable', directory: directory)
+    end
+
+    it 'refuses a branch CI ran on that is not listed' do
+      File.write(event_file, JSON.generate('workflow_run' => { 'head_branch' => 'topic' }))
+      expect { build.capture! }.to raise_error(/explicitly allowed branch/)
+    end
+
+    it 'keeps GITHUB_REF for a version that names no channel' do
+      ENV['INPUT_VERSION'] = ''
+      build.capture!
+      expect(RubyGemRelease::SourceControl::Git).to have_received(:new).with(branch: nil, directory: directory)
+    end
+  end
+
   it 'rejects dirty dependencies before evaluating the gemspec or exporting context', :aggregate_failures do
     File.write('fixture.gemspec', "raise 'gemspec must not load'\n")
     allow(git).to receive(:check_clean!).and_raise('Release requires a clean checkout')
@@ -146,15 +216,15 @@ RSpec.describe RubyGemRelease::Workflow::Environment do
   end
 
   it 'uses the supplied destination authentication policy without contacting RubyGems' do
-    destination = instance_double(RubyGemRelease::Destination, authentication: nil)
-    described_class.new.resolve!(destination: destination)
+    destination = instance_double(RubyGemRelease::Publisher, authentication: nil)
+    described_class.new.resolve!(publisher: destination)
     expect(Net::HTTP).not_to have_received(:start)
     expect(File.read(environment_file)).to include("RELEASE_VERSION=1.2.3\n", "RELEASE_AUTH_MODE=\n")
   end
 
   it 'rejects unsupported automatic authentication before version checks or staging' do
-    destination = instance_double(RubyGemRelease::Destination, authentication: 'unsupported')
-    expect { described_class.new.resolve!(destination: destination) }.to raise_error(ArgumentError, /unsupported destination authentication/)
+    destination = instance_double(RubyGemRelease::Publisher, authentication: 'unsupported')
+    expect { described_class.new.resolve!(publisher: destination) }.to raise_error(ArgumentError, /unsupported publisher authentication/)
     expect(git).not_to have_received(:stage_changes!)
     expect(File.read(environment_file)).to eq('')
   end
@@ -182,11 +252,11 @@ RSpec.describe RubyGemRelease::Workflow::Environment do
     it 'captures and resolves without using Actions files or RubyGems' do
       File.write('other.gemspec', "raise 'unselected gemspec must not load'\n")
       values['INPUT_GEMSPEC_PATH'] = 'fixture.gemspec'
-      destination = instance_double(RubyGemRelease::Destination, authentication: nil)
+      destination = instance_double(RubyGemRelease::Publisher, authentication: nil)
       instance = described_class.new(provider: provider)
       instance.capture!
       File.write('version.rb', "VERSION = '2.0.0'\n")
-      instance.resolve!(destination: destination)
+      instance.resolve!(publisher: destination)
       expect(values).to include('GEMSPEC_VERSION' => '1.2.3', 'RELEASE_VERSION' => '2.0.0', 'RELEASE_DATA_DIR' => directory)
       expect(File).to exist(values.fetch('RELEASE_STATE_FILE'))
       expect(git).to have_received(:configure!).with(name: 'ruby-gem-release', email: 'ruby-gem-release@localhost')
@@ -198,6 +268,80 @@ RSpec.describe RubyGemRelease::Workflow::Environment do
       values['SOURCE_REF'] = 'refs/heads/topic'
       expect { described_class.new(provider: provider).capture! }.to raise_error(/default branch/)
       expect(git).not_to have_received(:configure!)
+    end
+  end
+
+  context 'with a prerelease channel' do
+    def capture(channels = %w[next], **)
+      described_class.new(channels: channels, **).capture!
+      File.readlines(environment_file, chomp: true).grep(/\ARELEASE_CHANNEL_VERSION=/).last.delete_prefix('RELEASE_CHANNEL_VERSION=')
+    end
+
+    def tags(commits)
+      allow(git).to receive(:tag_commits).with('v1.2.3-next.*').and_return(commits)
+    end
+
+    before do
+      ENV['INPUT_VERSION'] = 'next'
+      allow(git).to receive(:parents) { |commit| ["parent-of-#{commit}"] }
+      allow(git).to receive_messages(tag_commit: nil, contains?: false)
+    end
+
+    it 'starts at 1 without tags of the channel for the version', :aggregate_failures do
+      tags({})
+      expect(capture).to eq('1.2.3.pre.next.1')
+      expect(File.read(environment_file)).to include("GEMSPEC_VERSION=1.2.3\n")
+    end
+
+    it 'takes one more than the highest number, across gaps, ignoring other channels, prereleases, and stable tags' do
+      tags('v1.2.3-next.1' => 'a', 'v1.2.3-next.9' => 'b', 'v1.2.3-next.10' => 'c', 'v1.2.3-next.x' => 'd', 'v1.2.3-next.1.1' => 'e', 'v1.2.3-next.010' => 'f')
+      expect(capture).to eq('1.2.3.pre.next.11')
+    end
+
+    it 'reuses the number of a tag made from the source commit, so a rerun completes the same prerelease', :aggregate_failures do
+      tags('v1.2.3-next.4' => 'release-commit', 'v1.2.3-next.5' => 'later-commit')
+      allow(git).to receive(:parents).with('release-commit').and_return(['initial-commit'])
+      expect(capture).to eq('1.2.3.pre.next.4')
+      tags('v1.2.3-next.2' => 'initial-commit')
+      expect(capture).to eq('1.2.3.pre.next.2')
+    end
+
+    it 'refuses a new number for a source commit that the newest build already includes', :aggregate_failures do
+      tags('v1.2.3-next.1' => 'old-release', 'v1.2.3-next.2' => 'new-release')
+      allow(git).to receive(:parents).with('new-release').and_return(['newer-commit'])
+      allow(git).to receive(:contains?).with('newer-commit', git.head).and_return(true)
+      expect { capture }.to raise_error(ArgumentError, "build v1.2.3-next.2 already includes source commit #{git.head}; start a new run from a newer commit")
+      allow(git).to receive(:contains?).with('newer-commit', git.head).and_return(false)
+      expect(capture).to eq('1.2.3.pre.next.3')
+    end
+
+    it 'exports no channel version for a version or an empty version input', :aggregate_failures do
+      ['', '1.2.4'].each do |version|
+        ENV['INPUT_VERSION'] = version
+        expect(capture).to eq('')
+      end
+    end
+
+    it 'needs a declared channel, a supporting workflow, a stable version, and an unreleased version', :aggregate_failures do
+      tags({})
+      expect { capture([]) }.to raise_error(ArgumentError, /version next names no declared prerelease channel; declared channels: none/)
+      expect { capture(%w[beta]) }.to raise_error(ArgumentError, 'version next names no declared prerelease channel; declared channels: beta')
+      expect { capture(nil, unsupported: 'Workflow::SemanticRubyGem') }.to raise_error(ArgumentError, 'Workflow::SemanticRubyGem does not support prerelease channels, such as version next')
+      allow(git).to receive(:tag_commit).with('1.2.3').and_return('released-commit')
+      expect { capture }.to raise_error(ArgumentError, /version 1.2.3 is already released as v1.2.3; a channel builds the next version/)
+      File.write('version.rb', "VERSION = '1.3.0.rc1'\n")
+      expect { capture }.to raise_error(ArgumentError, /build on the next stable version, but the version is the prerelease 1.3.0.rc1; set a stable version such as 1.3.0/)
+      expect(File.read(environment_file)).to eq('')
+    end
+
+    it 'resolves the prepared channel version and rejects a different one', :aggregate_failures do
+      tags({})
+      capture
+      File.write('version.rb', "VERSION = '1.2.3.pre.next.1'\n")
+      described_class.new.resolve!
+      expect(File.read(environment_file)).to include("RELEASE_VERSION=1.2.3.pre.next.1\n")
+      File.write('version.rb', "VERSION = '1.2.3'\n")
+      expect { described_class.new.resolve! }.to raise_error(/Prepared version 1.2.3 does not match selected version 1.2.3.pre.next.1/)
     end
   end
 
@@ -221,6 +365,35 @@ RSpec.describe RubyGemRelease::Workflow::Environment do
     it 'rejects an invalid timezone before exporting inputs', :aggregate_failures do
       ENV['TZ'] = 'Unknown/Zone'
       expect { described_class.new.configure! }.to raise_error(ArgumentError, /timezone/)
+      expect(File.read(environment_file)).to eq('')
+    end
+
+    it 'exports the attestation kinds on one line, so that publication knows what was asked for' do
+      ENV['INPUT_ATTESTATIONS'] = "build-provenance,\n build-provenance\n"
+      described_class.new.configure!
+      expect(File.read(environment_file)).to include("INPUT_ATTESTATIONS=build-provenance\n")
+    end
+
+    it 'accepts known attestation kinds, separated by spaces or commas, and rejects others before exporting inputs', :aggregate_failures do
+      ['', 'build-provenance', 'sbom', ' build-provenance, sbom build-provenance '].each do |value|
+        ENV['INPUT_ATTESTATIONS'] = value
+        expect { described_class.new.configure! }.not_to raise_error
+      end
+      File.write(environment_file, '')
+      %w[true build-provenance,sboms].each do |value|
+        ENV['INPUT_ATTESTATIONS'] = value
+        expect { described_class.new.configure! }.to raise_error(ArgumentError, /unknown attestation kinds: (true|sboms); use build-provenance, sbom/)
+      end
+      expect(File.read(environment_file)).to eq('')
+    end
+
+    it 'checks a channel named by the version input before exporting inputs', :aggregate_failures do
+      ENV['INPUT_VERSION'] = 'next'
+      described_class.new.configure!
+      expect(File.read(environment_file)).to include("INPUT_VERSION=next\n")
+      File.write(environment_file, '')
+      ENV['INPUT_VERSION'] = 'Next'
+      expect { described_class.new.configure! }.to raise_error(ArgumentError, /invalid prerelease channel "Next"/)
       expect(File.read(environment_file)).to eq('')
     end
 

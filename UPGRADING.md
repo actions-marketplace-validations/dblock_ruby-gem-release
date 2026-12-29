@@ -2,6 +2,201 @@
 
 Upgrade the gem and pinned workflow or action together. Apply the relevant changes below; see the linked PRs for details.
 
+## Upgrading To 0.13.0
+
+### Container Images Are Attested
+
+With `attestations: build-provenance` and `containers:`, a stable release now also attests each container image ([#140](https://github.com/dblock/ruby-gem-release/pull/140)). There is nothing to change. The digest that `gh attestation verify oci://` looks up is that of the index in the registry.
+
+### A Missing Attestation Stops the Release
+
+The `publish` of the built-in workflows now fails when `INPUT_ATTESTATIONS` names a kind that `RELEASE_ATTESTATIONS` does not. The action and the reusable workflow set both. If your own workflow sets `INPUT_ATTESTATIONS`, set `RELEASE_ATTESTATIONS` for the publish step once `actions/attest` returned an attestation ID.
+
+### The Gem Depends on `bundler-sbom`
+
+`bundle install` now also installs `bundler-sbom`, `rexml`, and `spdx-licenses`, which [generate an SBOM](docs/assets.md#generated-sbom) ([#143](https://github.com/dblock/ruby-gem-release/pull/143)). If your Gemfile has `bundler-sbom` at another version than 0.4.0, change it to 0.4.0 or remove it. If you commit `Gemfile.lock`, it lists the three gems after the upgrade.
+
+## Upgrading To 0.12.0
+
+### Rename to the Shared Names
+
+Inputs, keywords, classes, hook stages, and variables now have the [names that the Releases as Code libraries share](https://github.com/dblock/releases-as-code/blob/master/design/names.md) ([#129](https://github.com/dblock/ruby-gem-release/pull/129)). The old names no longer work. Behavior is the same.
+
+#### Workflow and Action Inputs
+
+| Old                 | New                                             |
+| ---                 | ---                                             |
+| `system-setup`      | `system-setup-command` (reusable workflow only) |
+| `prepare-artifacts` | `prepare-artifacts-command`                     |
+| `validate`          | `validate-command`                              |
+| `prepare`           | `prepare-command`                               |
+| `test`              | `test-command`                                  |
+| `publish`           | `publish-command`                               |
+| `bump`              | `bump-command`                                  |
+| `success`           | `success-command`                               |
+| `failure`           | `failure-command`                               |
+
+The default `git-user-email` is now `41898282+github-actions[bot]@users.noreply.github.com`.
+
+#### Keywords and Values
+
+| Old                                        | New                                            |
+| ---                                        | ---                                            |
+| `destination:`                             | `publisher:`                                   |
+| `hosting:`                                 | `host:`                                        |
+| `Channel.new(publish:)`                    | `Channel.new(destinations:)`                   |
+| `:hosting`                                 | `:github`                                      |
+| `:destination`                             | `:rubygems`                                    |
+| `Workflow::Preflight.new(publish:)`        | `Workflow::Preflight.new(destinations:)`       |
+| `Channel#publish`, `Channel#publish?`      | `Channel#destinations`, `Channel#destination?` |
+| `Channel::PUBLISH`                         | `Channel::DESTINATIONS`                        |
+| `verification_delay:`                      | `verification_delay_seconds:`                  |
+| `workflow.destination`, `workflow.hosting` | `workflow.publisher`, `workflow.host`          |
+
+#### Classes
+
+| Old                      | New                           |
+| ---                      | ---                           |
+| `Destination`            | `Publisher`                   |
+| `Destination::RubyGems`  | `Publisher::RubyGems`         |
+| `Hosting::GitHubRelease` | `ReleaseHost::GitHub`         |
+| `Download::URL`          | `Download::Url`               |
+| `Workflow::Hooks`        | `Workflow::LifecycleHooks`    |
+| `ExecutionContext`       | `ReleaseHookContext`          |
+| `RSpec::Destination`     | `RSpec::SimulatedRegistry`    |
+| `RSpec::Hosting`         | `RSpec::SimulatedReleaseHost` |
+| `RSpec::Project`         | `RSpec::ReleaseTestProject`   |
+
+The `require` paths follow the classes, such as `ruby-gem-release/release_host/github`.
+
+#### Hook Stages
+
+| Old                      | New        |
+| ---                      | ---        |
+| `prepare_release`        | `prepare`  |
+| `checkpoint`             | `preserve` |
+| `commit_release`         | `commit`   |
+| `build_package`          | `build`    |
+| `tag_release`            | `tag`      |
+| `publish_registry`       | `publish`  |
+| `push_release`           | `push`     |
+| `publish_hosted_release` | `host`     |
+| `prepare_next`           | `next`     |
+
+`before` and `after` raise for an old name. Code that compares `ctx.stage` or `failure.error.stage` with an old name must change too.
+
+#### Tasks and Methods
+
+The task and methods named after a step follow it ([#130](https://github.com/dblock/ruby-gem-release/pull/130)). Upgrade the gem and the pinned workflow or action together, because the older ones run the old task.
+
+| Old                           | New                         |
+| ---                           | ---                         |
+| `release:workflow:checkpoint` | `release:workflow:preserve` |
+| `workflow.checkpoint!`        | `workflow.preserve!`        |
+| `changelog.prepare_next!`     | `changelog.next!`           |
+
+A custom `changelog:` object must rename its method. A changelog that still has `prepare_next!` fails after publication, when the release prepares the next development version.
+
+#### Actions Step IDs
+
+`failure.phase`, `ctx.step.id`, and `ctx.steps` use the new IDs.
+
+| Old                                  | New                |
+| ---                                  | ---                |
+| `capture_release_context`            | `capture`          |
+| `validate_release`                   | `validate`         |
+| `prepare_release`                    | `prepare`          |
+| `resolve_prepared_version`           | `resolve_version`  |
+| `checkpoint_release`                 | `preserve`         |
+| `preserve_release_artifacts`         | `upload_artifacts` |
+| `publish_release`                    | `publish`          |
+| `prepare_next_development_iteration` | `next`             |
+| `release_success_callback`           | `success`          |
+| `release_failure_callback`           | `failure`          |
+
+Outside Actions, `failure.phase` holds a task name, so it can be `release:workflow:preserve`. The other step IDs are the same.
+
+#### Validation After Edits
+
+`validate-command`, `validate:`, and the `validate` hooks now run after `release:prepare`, not before it ([#133](https://github.com/dblock/ruby-gem-release/pull/133)). They see the new version and changelog, and must not change files. Move checks that need the old files to `before(:prepare)`. A check for pending notes alone now fails, because preparing moves the notes into the version's section, so check `released?(ctx.release.version) || pending?`. A custom `prepare` callback calls `git.stage_release!` instead of `git.stage_changes!` to restore its edits.
+
+A failure before the release commit now restores the files that `release:prepare` edited. New files and other changes stay, and are listed. A custom workflow file needs a `release:workflow:restore` step, and a custom `git:` object needs `stage_release!` and `restore_release!` to restore.
+
+A semantic release now analyzes commits in `release:prepare`, before its hooks, so having nothing to release fails in the `prepare` phase. Move setup that analysis needs from `before(:validate)` to `after(:capture)`.
+
+A channel build is now compared with stable releases only, on the latest commit of its branch.
+
+#### Prerelease Channels
+
+A channel release now pushes its tag before it publishes the gem, so `push` hooks run before `publish`. A failed publication leaves the tag, which holds the build number, and a rerun finishes that build. `keep:` no longer deletes draft prereleases or their tags.
+
+#### Versions, Notes, and Source Dates
+
+- A new version must be higher than every release tagged on the current branch's history. A release that is not higher now fails before any change. Reruns of a release still work.
+- With `changelog: nil`, or an `rgr.json` project that turns the changelog off or has none, the notes are `Release X.Y.Z.`. To keep GitHub's generated notes, pass `changelog: RubyGemRelease::Changelog::GitHubReleaseNotes.new`, or set `"changelog-format": "github-release-notes"`. Rerunning an older release replaces its generated notes with the new line.
+- Capture always sets `SOURCE_DATE_EPOCH` to the source commit time and replaces a value that you set.
+
+#### Asset Command Variables
+
+| Old                       | New                   |
+| ---                       | ---                   |
+| `RELEASE_ASSET_DIRECTORY` | `RGR_ASSET_DIRECTORY` |
+| `RELEASE_VERSION`         | `RGR_RELEASE_VERSION` |
+| `RELEASE_COMMIT`          | `RGR_RELEASE_COMMIT`  |
+
+This applies to the `package_command:` and `artifact_check_command:` of `Assets`. The `{artifact-directory}`, `{release-version}`, and `{release-commit}` placeholders are the same.
+
+The errors that named the replacements for `bump:` and `expand_references:` are gone. These keywords now raise Ruby's unknown keyword error.
+
+Finish or [recover](RELEASING.md#verify-and-recover) an interrupted release before you upgrade. A rerun uses the commit and the pinned workflow that the release started with.
+
+## Upgrading To 0.11.0
+
+### Grant `actions: read`
+
+Before publication, both Actions interfaces now download the recovery artifact again and verify it ([#109](https://github.com/dblock/ruby-gem-release/pull/109)). This needs `actions: read`. A caller that sets `permissions:` must add it:
+
+```yaml
+permissions:
+  actions: read
+  contents: write
+  id-token: write
+```
+
+Without it, the release fails at the verification step, before anything is published.
+
+### Replace `bump:` and `expand_references:`
+
+Two true/false keywords now take values ([#118](https://github.com/dblock/ruby-gem-release/pull/118)). The old keywords raise an error that names the replacement.
+
+`Workflow::SemanticRubyGem` takes `next_version:` instead of `bump:`. The default, `nil`, still skips the next development version. `bump: true` becomes `next_version: :patch`, or `:minor` or `:major` to bump that part:
+
+```ruby
+RubyGemRelease::Workflow::SemanticRubyGem.new(
+  version: RubyGemRelease::Version::RubyConstant.new(path: 'lib/example/version.rb', constant: 'VERSION'),
+  next_version: :patch
+).install_tasks
+```
+
+`Changelog::Notes` takes `references:` instead of `expand_references:`. The default, `:keep`, keeps reference links as written. `expand_references: true` becomes `references: :inline`.
+
+### Other Changes
+
+Nothing else needs changes. [#104](https://github.com/dblock/ruby-gem-release/pull/104) adds [`Changelog::GitHubReleaseNotes`](docs/changelogs.md#github-release-notes), and both Actions interfaces now pass `GH_TOKEN` to the preparation step.
+
+To replace a handwritten changelog with GitHub's generated notes, pass the new changelog:
+
+```ruby
+RubyGemRelease::Workflow::RubyGem.new(
+  version: RubyGemRelease::Version::RubyConstant.new(path: 'lib/example/version.rb', constant: 'VERSION'),
+  changelog: RubyGemRelease::Changelog::GitHubReleaseNotes.new
+).install_tasks
+```
+
+Any existing changelog file is then left untouched. Preparation calls GitHub and needs full history and the token, which the Actions interfaces already provide.
+
+The release state file has a new `release_notes` field, and execution contexts gain `release_notes` and `record_release_notes!`. `Tasks` now passes `release_notes:` to `provider.context`, so a custom `ExecutionContext` subclass that lists its keyword arguments must also accept `release_notes:`, or accept `**` and pass it to `super`.
+
 ## Upgrading To 0.7.0
 
 ### Version Objects Require `set!`
@@ -82,14 +277,14 @@ Update custom commands and provider environment hashes to use these names; there
 | `COMMAND`                  | `RELEASE_COMMAND`        |
 | `RUBYGEMS_OWNER`           | `RUBYGEMS_OWNER_ID`      |
 
-Rename `release.previous_version` to `release.gemspec_version` and the `Release.new` keyword `previous_version:` to `gemspec_version:`. The gemspec version is captured before release preparation, not the last published version; the source commit is the checkout commit hash captured at workflow start, not necessarily the later tagged commit. See [release values](docs/release.md#gemspec-version).
+Rename `release.previous_version` to `release.gemspec_version` and the `Release.new` keyword `previous_version:` to `gemspec_version:`. The gemspec version is captured before release preparation, not the last published version; the source commit is the checkout commit hash captured at workflow start, not necessarily the later tagged commit. See [release values](docs/release.md).
 
 ### Component Changes
 
 - Remove GitHub step `outputs` and `Package::RubyGem#name`; step history exposes only `id`, `outcome`, and `conclusion`, and package identity comes from the verified archive. Call `Git#check_current!` without a positional release argument ([#47](https://github.com/dblock/ruby-gem-release/pull/47)).
 - Remove the `schema_version` field from invocation-local state files ([#45](https://github.com/dblock/ruby-gem-release/pull/45)). Only `analysis` and `next_version` are accepted; unexpected fields and malformed values still fail. Capture creates fresh private files, so no migration is needed.
 - Remove `ExecutionProvider#output` and `#outputs`, `Git#check_tag!` and `#published?`, `Destination#check_version!`, and `GitHubRelease#published?` ([#43](https://github.com/dblock/ruby-gem-release/pull/43)). Providers transport environment exports. Registry destinations retain checksum-verified `published?`, while Git and hosting reconcile within their operations. Capture creates fresh invocation-local state files; do not reuse older formats.
-- Capture defaults `SOURCE_DATE_EPOCH` to the committer timestamp of the original source commit, controlling the gemspec date and archive timestamps. Explicit values take precedence. Reruns must use the same source commit and build inputs; use the original epoch when reproducing older packages. See [package builds](docs/package/ruby_gem.md#build) and [#40](https://github.com/dblock/ruby-gem-release/pull/40).
+- Capture defaults `SOURCE_DATE_EPOCH` to the committer timestamp of the original source commit, controlling the gemspec date and archive timestamps. Explicit values take precedence. Reruns must use the same source commit and build inputs; use the original epoch when reproducing older packages. See [package builds](docs/packages.md#methods) and [#40](https://github.com/dblock/ruby-gem-release/pull/40).
 - Release tasks must be idempotent for the same checkout and inputs, without recovery flags or state restoration. Actions configurations need a `workflow:` implementing `checkpoint!` before artifact preservation. Destinations need checksum-verified `published?(release, package:)`; version objects must accept `increment!(from:)` to anchor bumps to the release version, and default validation needs changelog `released?(version)` or a custom callback. Hosted metadata/assets are replaceable; Git tags and registry versions remain immutable. See [reruns](RELEASING.md#verify-and-recover) and [#40](https://github.com/dblock/ruby-gem-release/pull/40).
 - Authentication is now part of `release:publish`, through the destination's `authenticate!(provider:)` hook; subclass `Destination` for its default that retains preconfigured credentials, or implement the hook on custom destination objects. RubyGems exchanges accept an optional owner and export credentials without creating or modifying `~/.gem/credentials`. Custom commands bypassing `release:publish` must own authentication; callbacks invoked by the task inherit its exported key variables. Authentication failures are reported under `publish_release`, not a separate authentication step. See [#36](https://github.com/dblock/ruby-gem-release/pull/36).
 - Git and package objects now use `RELEASE_DATA_DIR` instead of `RUNNER_TEMP`; direct Git identity defaults are provider-neutral. Standard Actions behavior is unchanged. Inject `provider:` to replace execution services independently of hosting and registry destinations. See [#32](https://github.com/dblock/ruby-gem-release/pull/32).

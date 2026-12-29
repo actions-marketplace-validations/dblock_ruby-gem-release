@@ -3,11 +3,21 @@
 require 'open3'
 require 'tmpdir'
 require 'fileutils'
+require_relative 'git/floating_tags'
 require_relative 'git/preparation'
+require_relative '../version/components'
+require_relative '../version/channel'
 
 module RubyGemRelease
   module SourceControl
     class Git
+      include FloatingTags
+
+      # Release notes as a tag keeps them: without surrounding blank space and with Unix line endings.
+      def self.normalized_notes(notes)
+        notes.gsub("\r\n", "\n").strip
+      end
+
       def self.command(*)
         output, error, status = Open3.capture3('git', *)
         raise "Git command failed: #{error.strip}\n#{output.strip}" unless status.success?
@@ -39,8 +49,8 @@ module RubyGemRelease
       end
 
       def check_current!(expected: head, allow_ancestor: false)
-        run('fetch', @remote, branch, '--tags')
-        raise 'Default branch advanced; start a new release' unless remote_head == expected || (allow_ancestor && ancestor?(expected, remote_head))
+        fetch_tags
+        raise advanced unless remote_head == expected || (allow_ancestor && ancestor?(expected, remote_head))
       end
 
       def check_clean!
@@ -51,10 +61,21 @@ module RubyGemRelease
         preparation.stage_changes!(&)
       end
 
+      # Like stage_changes!, for the edits of a release: a failure puts them back.
+      def stage_release!(&)
+        preparation.stage_release!(&)
+      end
+
+      def restore_release!
+        preparation.restore_release!
+      end
+
       def commit!(release)
         @release = release
         @next_commit_parent = nil
         @source_commit = ENV['SOURCE_COMMIT'] || head
+        # A channel release commit is never pushed to a branch, so it must not move the checked-out one.
+        run('switch', '--quiet', '--detach') if channel
         existing = tag_commit(release.version)
         return reuse_release!(existing) if existing
 
@@ -72,37 +93,97 @@ module RubyGemRelease
         commit_changes("Prepare next development iteration, #{release.next_version}", required: true)
       end
 
-      def tag!(release)
+      # With notes, the tag is annotated and its message keeps the notes after a `Release X.Y.Z.` subject, so reruns reuse them.
+      def tag!(release, notes: nil)
         @release = release
         ensure_clean!
         fetch!
         existing = tag_commit(release.version)
-        raise "Release tag already exists at another commit: v#{release.version}" if existing && existing != head
+        raise "Release tag already exists at another commit: #{tag_name(release.version)}" if existing && existing != head
 
-        raise 'Default branch advanced; start a new release' unless release_current?(existing)
+        raise advanced unless release_current?(existing)
 
-        run('tag', "v#{release.version}") unless existing
+        existing ? check_tag_notes!(release.version, notes) : create_tag(release.version, notes)
         write_bundle(release)
+      end
+
+      # The release notes kept in the message of an annotated release tag, without any signature,
+      # or nil when there is no such tag or message.
+      def release_notes(version)
+        ref = "refs/tags/#{tag_name(version)}"
+        return unless tag_commit(version) && tag_field(ref, 'objecttype') == 'tag' && tag_field(ref, 'contents:subject') == tag_subject(version)
+
+        notes = tag_field(ref, 'contents:body')
+        notes unless notes.empty?
       end
 
       def push!(release = @release)
         raise ArgumentError, 'a release context is required before pushing' unless release
 
         fetch!
+        return push_prerelease_tag!(release) if channel
+
         @next_commit_parent ? push_iteration! : push_release!(release)
       end
 
+      # A channel run fetched the tags at capture; later, a tag another run pushed must not clobber the local one,
+      # so the push can report it.
       def fetch!
-        run('fetch', @remote, branch, '--tags')
+        channel ? run('fetch', @remote, branch) : fetch_tags
       end
 
       def tag_commit(version)
-        ref = "refs/tags/v#{version}"
+        ref = "refs/tags/#{tag_name(version)}"
         _output, error, status = Open3.capture3('git', 'show-ref', '--verify', '--quiet', ref)
         return if status.exitstatus == 1
         raise "Cannot inspect release tag: #{error}" unless status.success?
 
         run('rev-parse', "#{ref}^{commit}").strip
+      end
+
+      # The tags matching a pattern, such as v1.2.0-next.*, with the commit each points at.
+      def tag_commits(pattern)
+        run('for-each-ref', '--format=%(refname:strip=2) %(objectname) %(*objectname)', "refs/tags/#{pattern}").lines.to_h do |line|
+          name, object, peeled = line.split
+          [name, peeled || object]
+        end
+      end
+
+      # Raises unless version is higher than every release tagged in the history of the checkout, so a
+      # maintenance branch can release an older line. A tag at the checked-out commit, or on its release
+      # commit, is a rerun. A channel build passes its own version as build:, and the stable version it
+      # previews is compared with the stable releases on its branch, which may have moved on since the checkout.
+      def check_newer_version!(version, build: nil)
+        return if rerun?(build || version)
+
+        highest = highest_release(history: build ? fetched_head : 'HEAD', prereleases: !build)
+        return if highest.nil? || Gem::Version.new(version) > Gem::Version.new(highest)
+
+        raise ArgumentError, "version #{version} is not higher than #{highest}, which this branch already released as v#{highest}"
+      end
+
+      # Checks a channel release before anything is published: its tag is free or already at this build,
+      # and its stable version is not released. Returns :pushed when the tag is already at this build.
+      def check_prerelease_tag!(release)
+        base, = Version::Channel.parse(release.version, channel)
+        raise ArgumentError, "version #{release.version} is not a #{channel} prerelease version" if base.nil?
+
+        tag = tag_name(release.version)
+        existing = remote_tag(release.version)
+        return :pushed if existing == head
+        raise "Prerelease tag #{tag} already exists at another commit; another run took this number, so start a new run" if existing
+        raise "Version #{base} was released meanwhile as v#{base}, so the #{tag} prerelease is stale and was not published" if remote_tag(base)
+
+        :new
+      end
+
+      # Whether commit includes other in its history.
+      def contains?(commit, other)
+        ancestor?(other, commit)
+      end
+
+      def parents(commit)
+        run('rev-list', '--parents', '-n', '1', commit).split.drop(1)
       end
 
       def next_iteration(release)
@@ -113,16 +194,60 @@ module RubyGemRelease
         candidate = iteration_after(released)
         return unless candidate
 
-        version = run('log', '-1', '--format=%s', candidate)[/\APrepare next development iteration, (\d+\.\d+\.\d+)\n?\z/, 1]
+        version = run('log', '-1', '--format=%s', candidate)[/\APrepare next development iteration, (\d+\.\d+\.\d+(?:\.#{Version::Components::PRERELEASE.source})?)\n?\z/, 1]
         { commit: candidate, version: version, tree: run('rev-parse', "#{candidate}^{tree}").strip } if version
       end
 
       def write_bundle(release)
         FileUtils.mkdir_p(directory)
-        run('bundle', 'create', File.join(directory, 'release.bundle'), 'HEAD', "refs/tags/v#{release.version}")
+        run('bundle', 'create', File.join(directory, 'release.bundle'), 'HEAD', "refs/tags/#{tag_name(release.version)}")
       end
 
       private
+
+      def tag_subject(version)
+        "Release #{version}."
+      end
+
+      def tag_field(ref, field)
+        run('for-each-ref', "--format=%(#{field})", ref).strip
+      end
+
+      def create_tag(version, notes)
+        return run('tag', tag_name(version)) if notes.nil?
+        raise ArgumentError, 'release notes for the tag must be a nonempty string' unless notes.is_a?(String) && notes.match?(/\S/)
+
+        Dir.mktmpdir('ruby-gem-release-tag-') do |temporary|
+          path = File.join(temporary, 'message')
+          File.binwrite(path, "#{tag_subject(version)}\n\n#{self.class.normalized_notes(notes)}\n")
+          run('tag', '--annotate', '--cleanup=verbatim', '--file', path, tag_name(version))
+        end
+      end
+
+      def check_tag_notes!(version, notes)
+        tagged = release_notes(version)
+        return if tagged.nil? && notes.nil?
+        raise "Release tag #{tag_name(version)} keeps release notes, but this release has none to keep" if notes.nil?
+        raise "Release tag #{tag_name(version)} keeps no release notes" if tagged.nil?
+        raise "Release tag #{tag_name(version)} keeps different release notes" unless tagged == self.class.normalized_notes(notes)
+      end
+
+      def fetched_head
+        fetch!
+        remote_head
+      end
+
+      def highest_release(history:, prereleases:)
+        tags = run('tag', '--merged', history, '--list', 'v*').lines(chomp: true)
+        released = tags.map { |tag| tag.delete_prefix('v') }.grep(Version::Components::WITH_PRERELEASE)
+        released.reject! { |version| Version::Components.prerelease?(version) } unless prereleases
+        released.max_by { |version| Gem::Version.new(version) }
+      end
+
+      def rerun?(version)
+        existing = tag_commit(version)
+        !existing.nil? && run('rev-list', '--parents', '--max-count=1', existing).split.include?(head)
+      end
 
       def reuse_release!(existing)
         preparation.verify!
@@ -142,8 +267,11 @@ module RubyGemRelease
         head
       end
 
+      # A channel release builds on a commit of the branch, which may have moved on since, and never pushes the branch.
       def release_current?(existing)
         expected = @source_commit || ENV.fetch('SOURCE_COMMIT')
+        return ancestor?(expected, remote_head) if channel
+
         remote_head == expected || (existing && ancestor?(head, remote_head))
       end
 
@@ -158,7 +286,7 @@ module RubyGemRelease
         return push_missing_tag(release) if ancestor?(head, remote_head)
 
         check_current!(expected: @source_commit || ENV.fetch('SOURCE_COMMIT'))
-        run('push', '--atomic', @remote, "HEAD:refs/heads/#{branch}", "refs/tags/v#{release.version}")
+        run('push', '--atomic', @remote, "HEAD:refs/heads/#{branch}", "refs/tags/#{tag_name(release.version)}")
       end
 
       def iteration_after(released)
@@ -174,20 +302,51 @@ module RubyGemRelease
       end
 
       def remote_tag(version)
-        output = run('ls-remote', '--tags', @remote, "refs/tags/v#{version}", "refs/tags/v#{version}^{}")
-        entries = output.lines.map(&:split).to_h { |sha, ref| [ref, sha] }
-        entries["refs/tags/v#{version}^{}"] || entries["refs/tags/v#{version}"]
+        ref = "refs/tags/#{tag_name(version)}"
+        output = run('ls-remote', '--tags', @remote, ref, "#{ref}^{}")
+        entries = output.lines.map(&:split).to_h { |sha, name| [name, sha] }
+        entries["#{ref}^{}"] || entries[ref]
+      end
+
+      # Pushes only the tag of a channel release, at the commit made for its build, never the branch.
+      # The number is taken when the tag is pushed, so a tag that another run pushed first fails the release.
+      def push_prerelease_tag!(release)
+        return if check_prerelease_tag!(release) == :pushed
+        raise advanced unless release_current?(nil)
+
+        push_new_tag(tag_name(release.version))
+      end
+
+      def push_new_tag(tag)
+        run('push', @remote, "refs/tags/#{tag}")
+      rescue RuntimeError => e
+        raise "Pushing prerelease tag #{tag} was rejected; if another run created it meanwhile, start a new run. #{e.message}"
       end
 
       def push_missing_tag(release)
         existing = remote_tag(release.version)
         raise 'Remote release tag points at another commit' if existing && existing != head
 
-        run('push', @remote, "refs/tags/v#{release.version}") unless existing
+        run('push', @remote, "refs/tags/#{tag_name(release.version)}") unless existing
+      end
+
+      def tag_name(version)
+        Version::Channel.tag(version)
+      end
+
+      def channel
+        Version::Channel.current
       end
 
       def branch
         @branch ||= run('symbolic-ref', "refs/remotes/#{@remote}/HEAD").strip.delete_prefix("refs/remotes/#{@remote}/")
+      end
+
+      def advanced
+        return "The source commit is no longer on #{branch}; start a new prerelease" if channel
+
+        default = ENV.fetch('DEFAULT_BRANCH', nil)
+        "#{default.nil? || branch == default ? 'Default branch' : "Branch #{branch}"} advanced; start a new release"
       end
 
       def remote_head

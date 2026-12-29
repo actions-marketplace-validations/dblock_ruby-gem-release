@@ -1,47 +1,54 @@
 # `RubyGemRelease::SourceControl::Git`
 
-Handles the Git side of a release: clean and current checks, staging, the release commit and tag, a Git bundle (a one-file copy of the release for inspection), and pushes.
+The Git side of a release. The workflows use it for you; call it from your own callbacks:
 
-## Branch and Remote
+```ruby
+git = RubyGemRelease::SourceControl::Git.new
+git.commit!(release)
+git.tag!(release)
+git.push!(release)
+```
 
-`Git.new(branch: nil, remote: 'origin', directory: nil)` uses `DEFAULT_BRANCH` or the remote's default branch. `directory:` holds the bundle and the staged-tree snapshot; it defaults to a nonempty `RELEASE_DATA_DIR` or a new temporary directory, created on first use. Separate Ruby processes must share it, as both Actions interfaces do through their execution provider.
+Common rules are in [Git and Tags](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#git-and-tags). Failed commands raise without retries. Publish the gem before the push, as in [Release Order](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#release-order); a failed push then needs [recovery](../../RELEASING.md#verify-and-recover). A [prerelease channel](../workflow/ruby_gem.md#prerelease-channels) pushes its tag before the gem. A new version must be [higher than the branch's releases](../workflow/ruby_gem.md#version).
 
-## Configure
+## Options
 
-`configure!(name:, email:)` sets the commit identity for this checkout only. Direct calls default to `ruby-gem-release` and `ruby-gem-release@localhost`; blank values or line breaks raise. The workflow passes the execution provider's identity, the GitHub bot on Actions.
+`Git.new(branch: nil, remote: 'origin', directory: nil)`:
 
-## Head
+- `branch:` defaults to `DEFAULT_BRANCH`, or the remote's default branch. The standard workflow passes a [listed branch](../workflow/ruby_gem.md#branches).
+- `directory:` holds the Git bundle and the staged-tree snapshot. It defaults to a nonempty `RELEASE_DATA_DIR` or a new temporary directory. Separate Ruby processes must share it.
 
-`head` returns the current commit. `timestamp(commit)` returns its committer time in Unix seconds, used for reproducible package timestamps.
-
-## Check Current
-
-`check_current!(expected: head, allow_ancestor: false)` fetches the remote branch and tags and raises if the branch moved. Capture allows an ancestor, so a rerun can use the original source commit after its release advanced the branch.
-
-## Commit
-
-`commit!(release)` commits staged preparation changes, if any; it never stages. Unstaged changes, untracked files that are not ignored, or an index that differs from the saved preparation raise. It keeps the source commit (`SOURCE_COMMIT` in the workflow) for later checks. An existing release tag is reused only when its whole tree matches.
+`configure!(name:, email:)` sets the commit identity for this checkout only. It defaults to `ruby-gem-release` and `ruby-gem-release@localhost`; blank values or line breaks raise. The workflows use the GitHub bot on Actions.
 
 ## Clean Checkout and Preparation
 
-`check_clean!` raises on any tracked change, staged or not, and any untracked file that is not ignored. Ignore rules apply, but tracked files are never exempt. The error lists the paths and suggests deleting generated files, restoring changes, or ignoring dependency output. Both Actions interfaces call it after installing dependencies and before loading the gemspec or editing files.
+`check_clean!` raises on any tracked change, staged or not, and any untracked file that is not ignored. The error lists the paths. Delete generated files, restore changes, or ignore dependency output. Both Actions interfaces check after installing dependencies and before loading the gemspec.
 
-`stage_changes! { ... }` requires a clean checkout, runs your trusted preparation block, and stages every changed path, including added, renamed, and deleted files, with literal Git arguments. Without a block, it stages current changes; the workflow does this after the `prepare` command, before tests. It saves the staged tree as `prepared-tree`, so files staged later cannot slip into the release. If the block raises, nothing is staged. Do not call it during publication to accept unexpected test output.
+`stage_release! { ... }` does the same for the edits of a release, and remembers their paths. When the block, or anything later before `commit!`, fails, `restore_release!` puts those files back, and leaves and lists new files and other changes.
 
-## Tag
+`stage_changes! { ... }` requires a clean checkout, runs your trusted block, and stages every changed path, including added, renamed, and deleted files. Without a block, it stages current changes. It saves the staged tree, so files staged later cannot slip into the release. If the block raises, nothing is staged. Do not call it during publication to accept unexpected test output.
 
-`tag!(release)` raises if the build changed the checkout or the branch moved, reuses a tag only when it points at the release commit, and writes `release.bundle`. A tag on another commit raises.
+## Commit, Tag, and Push
 
-## Commit Next
+| Method                                                  | Does                                                                                                                                              |
+| ---                                                     | ---                                                                                                                                               |
+| `head`, `timestamp(commit)`                             | The current commit, and the committer time of a commit in Unix seconds.                                                                           |
+| `check_current!(expected: head, allow_ancestor: false)` | Fetches the branch and tags and raises if the branch moved. `allow_ancestor:` lets a rerun use the original source commit.                        |
+| `commit!(release)`                                      | Commits staged preparation, if any. It never stages. Unstaged or untracked files, or an index that differs from the saved preparation, raise.     |
+| `tag!(release)`                                         | Tags the release commit and writes `release.bundle`. Raises if the build changed the checkout, the branch moved, or the tag is on another commit. |
+| `commit_next!(release)`                                 | Commits staged edits as `Prepare next development iteration, VERSION`. There must be changes.                                                     |
+| `push!(release)`                                        | Pushes the release commit and tag atomically. After `commit_next!`, pushes only that commit. It never force-pushes or moves release tags.         |
 
-`commit_next!(release)` commits staged edits for a nonempty `next_version`, as `Prepare next development iteration, 0.5.1` for `0.5.1`. There must be changes. A rerun reuses a commit right after the release only when its version and full tree match; anything else raises.
+Reruns are safe. Matching commits, tags, and remote refs are reused, and a branch that already contains the release is never rewound. Unrelated new commits raise before publication. `tag_commit(version)` and `next_iteration(release)` read back existing commits.
 
-## Push
+## Annotated Tags
 
-`push!(release)` rechecks the remote branch, then pushes the release commit and tag in one atomic push. After `commit_next!`, it pushes only the next-version commit. It never force-pushes or moves tags.
+`tag!(release, notes:)` creates an annotated tag with the message `Release VERSION.`, an empty line, and the notes. An existing tag is reused only with the same notes. `release_notes(version)` reads them back, and returns `nil` for no tag, a lightweight tag, or another message. [Generated release notes](../changelogs.md#github-release-notes) use both.
 
-Reruns are safe: matching remote refs are skipped and a branch that already contains the release is never rewound. `tag_commit(version)` and `next_iteration(release)` read back existing commits; no state or artifact is restored. Unrelated new commits still raise before publication.
+## Prerelease Channels
 
-## Errors
+In a [channel](../workflow/ruby_gem.md#prerelease-channels) run, when `INPUT_VERSION` names the channel, version `0.2.0.pre.next.14` gets the tag `v0.2.0-next.14`. `commit!` detaches the checkout first, so no local branch moves. `tag!` and `push!` only require the source commit to still be on the branch. `push!` pushes only the tag, and fails when another run pushed it first. Later fetches skip tags. `tag_commits(pattern)` and `parents(commit)` are what capture uses to number builds.
 
-Failed commands raise without retries. Publish the gem before the atomic push, as in [Usage](../../README.md#usage): the gem then always exists before its tag, but a failed push needs recovery.
+## Floating Tags
+
+`floating_tags!(version, kinds)` moves the [floating tags](../workflow/ruby_gem.md#floating-tags) of a stable release to the current commit, which the remote `vVERSION` tag must point at, and returns the tags now there. It holds a lease on each value it read. A fetch that fails because such a tag moved is repeated with only the floating tags forced.

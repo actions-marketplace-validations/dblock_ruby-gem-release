@@ -13,7 +13,7 @@ RSpec.describe RubyGemRelease::Workflow::State do
     Dir.mktmpdir do |directory|
       path = described_class.create!(directory: directory)
       state = described_class.new(path: path)
-      ctx = RubyGemRelease::ExecutionContext.new(release: nil, task: 'release:validate', state: state)
+      ctx = RubyGemRelease::ReleaseHookContext.new(release: nil, task: 'release:validate', state: state)
       ctx.record_analysis!(decision)
       expect(ctx.analysis).to be_nil
       later = described_class.new(path: path)
@@ -26,19 +26,47 @@ RSpec.describe RubyGemRelease::Workflow::State do
     end
   end
 
+  it 'records a prerelease as the next development version and rejects SemVer prerelease syntax', :aggregate_failures do
+    Dir.mktmpdir do |directory|
+      state = described_class.new(path: described_class.create!(directory: directory))
+      state.record_next_version!('1.3.0.rc2')
+      expect(state.next_version).to eq('1.3.0.rc2')
+      expect { state.record_next_version!('1.3.0-rc.2') }.to raise_error(ArgumentError, /next version must be MAJOR.MINOR.PATCH or a prerelease/)
+    end
+  end
+
   it 'retains immutable process-local analysis and rejects unsupported payloads' do
     state = described_class.new
     expect { state.record_analysis!({}) }.to raise_error(ArgumentError, /semantic release decision/)
     state.record_analysis!(decision)
     state.record_next_version!('1.0.1')
-    ctx = RubyGemRelease::ExecutionContext.new(release: nil, task: 'release:success', state: state)
+    ctx = RubyGemRelease::ReleaseHookContext.new(release: nil, task: 'release:success', state: state)
     expect(ctx.analysis).to equal(decision)
     expect { state.record_analysis!(decision) }.to raise_error(ArgumentError, /already recorded/)
     Dir.mktmpdir do |directory|
       path = described_class.create!(directory: directory)
-      File.write(path, JSON.generate('next_version' => nil, 'analysis' => {}))
+      File.write(path, JSON.generate('next_version' => nil, 'analysis' => {}, 'release_notes' => nil))
       expect { described_class.new(path: path).next_version }.to raise_error(ArgumentError, /unsupported semantic decision/)
     end
+  end
+
+  it 'records generated release notes once and only for numeric workflows' do
+    Dir.mktmpdir do |directory|
+      path = described_class.create!(directory: directory)
+      state = described_class.new(path: path)
+      expect(state.release_notes).to be_nil
+      expect { state.record_release_notes!(" \n") }.to raise_error(ArgumentError, /nonempty string/)
+      expect(state.record_release_notes!("## What's Changed\n")).to eq("## What's Changed\n")
+      state.record_next_version!('1.2.4')
+      reloaded = described_class.new(path: path)
+      expect(reloaded.snapshot).to eq(next_version: '1.2.4', analysis: nil, release_notes: "## What's Changed\n")
+      expect(reloaded.release_notes).to be_frozen
+      expect { reloaded.record_release_notes!('Other notes.') }.to raise_error(ArgumentError, /already recorded/)
+      expect { reloaded.record_analysis!(decision) }.to raise_error(ArgumentError, /numeric workflow/)
+    end
+    semantic = described_class.new
+    semantic.record_analysis!(decision)
+    expect { semantic.record_release_notes!('- Change.') }.to raise_error(ArgumentError, /numeric workflow/)
   end
 
   it 'persists validated state across instances using private atomic files' do
@@ -77,8 +105,12 @@ RSpec.describe RubyGemRelease::Workflow::State do
         {},
         { 'next_version' => nil },
         { 'analysis' => nil },
-        { 'next_version' => '01.2.3', 'analysis' => nil },
-        { 'next_version' => nil, 'analysis' => nil, 'extra' => 'unsupported' }
+        { 'next_version' => nil, 'analysis' => nil },
+        { 'next_version' => '01.2.3', 'analysis' => nil, 'release_notes' => nil },
+        { 'next_version' => nil, 'analysis' => nil, 'release_notes' => ' ' },
+        { 'next_version' => nil, 'analysis' => nil, 'release_notes' => ['- Change.'] },
+        { 'next_version' => nil, 'analysis' => decision.to_h, 'release_notes' => '- Change.' },
+        { 'next_version' => nil, 'analysis' => nil, 'release_notes' => nil, 'extra' => 'unsupported' }
       ].each do |attributes|
         File.write(path, JSON.generate(attributes))
         expect { state.next_version }.to raise_error(ArgumentError)

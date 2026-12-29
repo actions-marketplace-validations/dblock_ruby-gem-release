@@ -7,7 +7,7 @@ branding:
 
 inputs:
   version:
-    description: Optional release version overriding the checked-in version in the standard workflow.
+    description: Optional release version overriding the checked-in version in the standard workflow, or a declared prerelease channel such as next.
     default: ''
   gemspec:
     description: Optional gemspec path; defaults to the only root gemspec.
@@ -23,48 +23,72 @@ inputs:
     default: github-actions[bot]
   git-user-email:
     description: Author email for release and next development iteration commits.
-    default: github-actions[bot]@users.noreply.github.com
+    default: 41898282+github-actions[bot]@users.noreply.github.com
   ruby-version:
     description: Ruby version used to validate and build.
     required: true
   timezone:
     description: Timezone for release dates and Git timestamps.
     default: UTC
-  prepare-artifacts:
+  prepare-artifacts-command:
     description: Optional command preparing explicitly selected input archives before context capture.
     default: ''
   artifacts:
     description: Additional newline-separated artifact paths to preserve before publication.
     default: ''
-  validate:
-    description: Command validating release preconditions; must exit nonzero on failure.
+  validate-command:
+    description: Command validating the prepared release files, before the release commit; must exit nonzero on failure.
     default: bundle exec rake release:validate
-  prepare:
-    description: Command to prepare release files; INPUT_VERSION is the selected release version.
+  prepare-command:
+    description: Command to prepare release files; INPUT_VERSION is the selected release version, or for a prerelease channel, RELEASE_CHANNEL_VERSION is.
     default: bundle exec rake release:prepare
-  test:
+  test-command:
     description: Command to test the prepared release.
     default: bundle exec rake
-  publish:
+  publish-command:
     description: Idempotent publication command; runs after recovery artifacts are preserved.
     default: bundle exec rake release:publish
-  bump:
+  bump-command:
     description: Command to prepare, commit, and push the next development iteration.
     default: bundle exec rake release:bump
-  success:
+  success-command:
     description: Command to run after the release and next development iteration succeed.
     default: bundle exec rake release:success
-  failure:
+  failure-command:
     description: Command to run after a release job failure.
     default: bundle exec rake release:failure
+  dry-run:
+    description: Set to true to check, validate, test, and build the release without pushing or publishing anything.
+    default: 'false'
+  attestations:
+    description: Attestation kinds for the gems, release assets, inventory, and container images before publication, space- or comma-separated. build-provenance signs how the files were built, and sbom signs the SBOM of the sbom setting. Both need the attestations and id-token write permissions.
+    default: ''
 
 runs:
   using: composite
   steps:
+    - name: Check Dry Run Input
+      shell: sh
+      env:
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        if [ "$INPUT_DRY_RUN" != true ] && [ "$INPUT_DRY_RUN" != false ]; then
+          echo '::error::dry-run must be true or false.'
+          exit 1
+        fi
+    - name: Check Channel Source
+      # A channel build from workflow_run runs only for a push to this repository, never for fork or pull request code.
+      if: ${{ inputs.version >= 'a' && github.event_name == 'workflow_run' && (github.event.workflow_run.event != 'push' || github.event.workflow_run.head_repository.full_name != github.repository) }}
+      shell: sh
+      run: |
+        echo '::error::A prerelease channel builds only a push to this repository; this workflow_run came from another event or repository.'
+        exit 1
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       id: checkout
       with:
         fetch-depth: 0
+        # A channel prerelease started by workflow_run builds the commit that CI tested.
+        ref: ${{ inputs.version >= 'a' && github.event.workflow_run.head_sha || '' }}
     - name: Select Gemfile
       id: select_gemfile
       if: ${{ inputs.gemfile != '' }}
@@ -74,21 +98,21 @@ runs:
       run: |
         [[ "$RELEASE_GEMFILE" != *$'\n'* && "$RELEASE_GEMFILE" != *$'\r'* ]] || { echo 'gemfile must be a single line' >&2; exit 1; }
         echo "BUNDLE_GEMFILE=$RELEASE_GEMFILE" >> "$GITHUB_ENV"
-    - uses: ruby/setup-ruby@7eaac3fe3108dfb746bef3a3c1a21344d57923c7 # v1.348.0
+    - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
       id: setup_ruby
       with:
         ruby-version: ${{ inputs.ruby-version }}
         bundler-cache: true
     - name: Prepare Input Artifacts
       id: prepare_input_artifacts
-      if: ${{ inputs.prepare-artifacts != '' }}
+      if: ${{ inputs.prepare-artifacts-command != '' }}
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        RELEASE_COMMAND: ${{ inputs.prepare-artifacts }}
+        RELEASE_COMMAND: ${{ inputs.prepare-artifacts-command }}
         RELEASE_STEP_ID: prepare_input_artifacts
         RELEASE_STEPS_JSON: ${{ toJSON(steps) }}
-      run: bash -euo pipefail -c "$RELEASE_COMMAND"
+      run: SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" bash -euo pipefail -c "$RELEASE_COMMAND"
     - name: Configure Release Inputs
       id: configure_release_inputs
       shell: bash
@@ -101,12 +125,13 @@ runs:
         GIT_USER_EMAIL: ${{ inputs.git-user-email }}
         RUBYGEMS_OWNER_ID: ${{ inputs.rubygems-owner }}
         TZ: ${{ inputs.timezone }}
+        INPUT_ATTESTATIONS: ${{ inputs.attestations }}
       run: bundle exec rake release:workflow:configure
     - name: Capture Release Context
-      id: capture_release_context
+      id: capture
       shell: bash
       env:
-        RELEASE_STEP_ID: capture_release_context
+        RELEASE_STEP_ID: capture
       run: bundle exec rake release:workflow:capture
     - name: Check Release Prerequisites
       id: check_release_prerequisites
@@ -115,93 +140,137 @@ runs:
         GH_TOKEN: ${{ github.token }}
         RELEASE_STEP_ID: check_release_prerequisites
       run: bundle exec rake release:workflow:preflight
-    - name: Validate Release
-      id: validate_release
+    - name: Prepare Release
+      id: prepare
       shell: bash
       env:
-        RELEASE_COMMAND: ${{ inputs.validate }}
-        RELEASE_STEP_ID: validate_release
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_COMMAND: ${{ inputs.prepare-command }}
+        RELEASE_STEP_ID: prepare
         RELEASE_STEPS_JSON: ${{ toJSON(steps) }}
       run: bash -euo pipefail -c "$RELEASE_COMMAND"
-    - name: Prepare Release
-      id: prepare_release
+    - name: Validate Release
+      id: validate
       shell: bash
       env:
-        RELEASE_COMMAND: ${{ inputs.prepare }}
-        RELEASE_STEP_ID: prepare_release
+        RELEASE_COMMAND: ${{ inputs.validate-command }}
+        RELEASE_STEP_ID: validate
         RELEASE_STEPS_JSON: ${{ toJSON(steps) }}
       run: bash -euo pipefail -c "$RELEASE_COMMAND"
     - name: Resolve Prepared Version
-      id: resolve_prepared_version
+      id: resolve_version
       shell: bash
       env:
-        RELEASE_STEP_ID: resolve_prepared_version
+        RELEASE_STEP_ID: resolve_version
       run: bundle exec rake release:workflow:resolve
     - name: Test Release
       id: test_release
       shell: bash
       env:
-        RELEASE_COMMAND: ${{ inputs.test }}
+        RELEASE_COMMAND: ${{ inputs.test-command }}
         RELEASE_STEP_ID: test_release
         RELEASE_STEPS_JSON: ${{ toJSON(steps) }}
       run: bash -euo pipefail -c "$RELEASE_COMMAND"
-    - name: Checkpoint Release
-      id: checkpoint_release
+    - name: Preserve Release
+      id: preserve
       shell: bash
       env:
-        RELEASE_STEP_ID: checkpoint_release
-      run: bundle exec rake release:workflow:checkpoint
-    - name: Preserve Release Artifacts
-      id: preserve_release_artifacts
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_STEP_ID: preserve
+      run: bundle exec rake release:workflow:preserve
+    - name: Upload Release Artifacts
+      id: upload_artifacts
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: release-gem-${{ env.RELEASE_VERSION }}-${{ github.run_id }}-${{ github.run_attempt }}
+        name: ${{ inputs.dry-run == 'true' && 'dry-run-' || '' }}release-gem-${{ env.RELEASE_VERSION }}-${{ github.run_id }}-${{ github.run_attempt }}
         path: |
           ${{ inputs.artifacts }}
           ${{ runner.temp }}/release.gem
           ${{ runner.temp }}/release.json
           ${{ runner.temp }}/release.bundle
+          ${{ runner.temp }}/release-assets/
         if-no-files-found: error
         retention-days: 30
-    - name: Publish Release
-      id: publish_release
+    - name: Verify Release Artifacts
+      id: verify_release_artifacts
+      if: ${{ inputs.dry-run != 'true' }}
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        RELEASE_COMMAND: ${{ inputs.publish }}
-        RELEASE_STEP_ID: publish_release
+        RELEASE_ARTIFACT_ID: ${{ steps.upload_artifacts.outputs.artifact-id }}
+        RELEASE_STEP_ID: verify_release_artifacts
+      run: bundle exec rake release:workflow:verify_artifact
+    - name: List Attestation Subjects
+      id: list_attestation_subjects
+      if: ${{ (contains(inputs.attestations, 'build-provenance') || contains(inputs.attestations, 'sbom')) && inputs.dry-run != 'true' }}
+      shell: bash
+      env:
+        RELEASE_STEP_ID: list_attestation_subjects
+      run: bundle exec rake release:workflow:attestation_subjects
+    - name: Attest Release Artifacts
+      id: attest_release_artifacts
+      if: ${{ contains(inputs.attestations, 'build-provenance') && inputs.dry-run != 'true' }}
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-checksums: ${{ runner.temp }}/release-attestation-subjects.txt
+    - name: Attest Release SBOM
+      id: attest_release_sbom
+      if: ${{ contains(inputs.attestations, 'sbom') && inputs.dry-run != 'true' }}
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-checksums: ${{ runner.temp }}/release-attestation-subjects.txt
+        sbom-path: ${{ runner.temp }}/release-attestation-sbom.json
+    - name: Publish Release
+      id: publish
+      if: ${{ inputs.dry-run != 'true' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_ATTESTATIONS: ${{ steps.attest_release_artifacts.outputs.attestation-id != '' && 'build-provenance' || '' }} ${{ steps.attest_release_sbom.outputs.attestation-id != '' && 'sbom' || '' }}
+        RELEASE_ATTESTATION_URL: ${{ steps.attest_release_artifacts.outputs.attestation-url }}
+        RELEASE_SBOM_ATTESTATION_URL: ${{ steps.attest_release_sbom.outputs.attestation-url }}
+        RELEASE_COMMAND: ${{ inputs.publish-command }}
+        RELEASE_STEP_ID: publish
         RELEASE_STEPS_JSON: ${{ toJSON(steps) }}
       run: bash -euo pipefail -c "$RELEASE_COMMAND"
     - name: Prepare Next Development Iteration
-      id: prepare_next_development_iteration
+      id: next
+      if: ${{ inputs.dry-run != 'true' }}
       shell: bash
       env:
-        RELEASE_COMMAND: ${{ inputs.bump }}
-        RELEASE_STEP_ID: prepare_next_development_iteration
+        RELEASE_COMMAND: ${{ inputs.bump-command }}
+        RELEASE_STEP_ID: next
         RELEASE_STEPS_JSON: ${{ toJSON(steps) }}
       run: bash -euo pipefail -c "$RELEASE_COMMAND"
     - name: Run Release Success Callback
-      id: release_success_callback
-      if: ${{ success() }}
+      id: success
+      if: ${{ success() && inputs.dry-run != 'true' }}
       shell: bash
       env:
-        RELEASE_COMMAND: ${{ inputs.success }}
-        RELEASE_STEP_ID: release_success_callback
+        RELEASE_COMMAND: ${{ inputs.success-command }}
+        RELEASE_STEP_ID: success
         RELEASE_STEPS_JSON: ${{ toJSON(steps) }}
       run: bash -euo pipefail -c "$RELEASE_COMMAND"
+    - name: Restore Release Files
+      id: restore_release_files
+      if: ${{ failure() && steps.setup_ruby.outcome == 'success' }}
+      shell: bash
+      env:
+        RELEASE_STEP_ID: restore_release_files
+      run: bundle exec rake release:workflow:restore
     - name: Determine Release Failure Phase
       id: determine_release_failure_phase
-      if: ${{ failure() && steps.setup_ruby.outcome == 'success' }}
+      if: ${{ failure() && steps.setup_ruby.outcome == 'success' && inputs.dry-run != 'true' }}
       shell: bash
       env:
         RELEASE_STEPS_JSON: ${{ toJSON(steps) }}
       run: bundle exec rake release:workflow:failure_phase
     - name: Run Release Failure Callback
-      id: release_failure_callback
-      if: ${{ failure() && steps.setup_ruby.outcome == 'success' }}
+      id: failure
+      if: ${{ failure() && steps.setup_ruby.outcome == 'success' && inputs.dry-run != 'true' }}
       shell: bash
       env:
-        RELEASE_COMMAND: ${{ inputs.failure }}
-        RELEASE_STEP_ID: release_failure_callback
+        RELEASE_COMMAND: ${{ inputs.failure-command }}
+        RELEASE_STEP_ID: failure
         RELEASE_STEPS_JSON: ${{ toJSON(steps) }}
       run: bash -euo pipefail -c "$RELEASE_COMMAND"

@@ -1,64 +1,311 @@
 # `RubyGemRelease::Workflow::RubyGem`
 
-`Workflow::RubyGem` installs the standard gem release tasks through [`Tasks`](../tasks.md). Only `version:` and `changelog:` are required. See [Usage](../../README.md#usage) for the minimal setup or [Detailed Usage](../usage.md) for manual callbacks.
+The standard workflow releases the version in your repository. Start with [Usage](../../README.md#usage). `version:` and `changelog:` are required. Everything else is optional.
 
 ## Version
 
-The required `version:` object implements `read`, `set!(value)`, and `increment!(from:)`; construction fails if any is missing. The next version is always calculated from `release.version`, so a rerun writes the same value.
+`version:` is a [version object](../usage.md#version-objects) with `read`, `set!(value)`, and `increment!(from:)`.
+
+A new version must be higher than every release tagged on the current branch's history, so a [listed branch](#branches) can still release an older line. A rerun of the same release is allowed. A [channel](#prerelease-channels) build compares the stable version it previews with the stable releases on the branch's latest commit, so prereleases do not block it.
 
 ## Next Version
 
-Optional `next_version:` picks the part to increment for the next development version: `:patch` (default), `:minor`, or `:major`, as a Symbol or String. For example, `next_version: :minor` starts `1.3.0` after releasing `1.2.0` or `1.2.1`.
+`next_version:` picks the part to increment after a release: `:patch` (default), `:minor`, or `:major`, as a Symbol or String. For example, `:minor` starts `1.3.0` after `1.2.1`. A custom version object needs `increment!(from:, part:)` for `:minor` and `:major`.
 
-`:patch` calls `increment!(from:)`; the others call `increment!(from:, part:)`, which [`RubyConstant`](../version/ruby_constant.md), [`PlainText`](../version/plain_text.md), and [`References`](../version/references.md) support. Construction fails for other values, or for `:minor` and `:major` when your `increment!` does not accept `part:`.
+`next_version: nil` changes nothing after the release. Before the next release:
+
+- set the new version yourself, or enter it as the `version` input;
+- add a new `Next` or `Unreleased` section to a handwritten changelog;
+- raise the version file, if you use [channels](#prerelease-channels), which read it;
+- use `release_references:` instead of [`Version::References`](../versions.md), which updates files only during the bump.
+
+## References
+
+Update other files that name the version. Each option maps file paths or `Dir.glob` patterns to regular expressions with a `version` capture:
+
+```ruby
+RubyGemRelease::Workflow::RubyGem.new(
+  version: RubyGemRelease::Version::RubyConstant.new(path: 'lib/example/version.rb', constant: 'VERSION'),
+  changelog: RubyGemRelease::Changelog::KeepAChangelog.new,
+  version_references: { 'package.json' => [/"version": "(?<version>[^"]+)"/] },
+  release_references: { 'README.md' => [/gem 'example', '~> (?<version>[^']+)'/] }
+).install_tasks
+```
+
+- `version_references` hold the version of the package itself. A release sets them to the release version, and the bump to the next version.
+- `release_references` point at the latest stable release, such as an installation snippet. They change in the release commit only.
+
+Every pattern must match its file, or at least one file of its glob, and a missing file fails. All files are checked before any is written. See [`Version::ReferenceSet`](../versions.md).
+
+## Branches
+
+Releases run from the default branch. To release patches from a maintenance branch, list the branches by exact name:
+
+```ruby
+RubyGemRelease::Workflow::RubyGem.new(
+  version: RubyGemRelease::Version::RubyConstant.new(path: 'lib/example/version.rb', constant: 'VERSION'),
+  changelog: RubyGemRelease::Changelog::KeepAChangelog.new,
+  branches: ['master', '1-2-stable']
+).install_tasks
+```
+
+The list replaces the default, so include the default branch. A release from a listed branch:
+
+- pushes the release commit, tag, and next version to that branch, and leaves the default branch alone;
+- needs the checkout at the branch tip, and stops if the branch moves;
+- creates the GitHub Release with `latest: false`, unless you pass your own `host:`.
+
+To set up the branch:
+
+1. Start it from the `Prepare next development iteration` commit that follows the release tag. Otherwise pass the `version` input.
+2. Keep the release workflow file and this Rakefile on it.
+3. Allow it in the `release` environment, if that limits deployment branches.
+4. Dispatch from it, for example with `gh workflow run release.yml --ref 1-2-stable`.
+
+Semantic releases do not support `branches:`.
+
+## Prereleases
+
+A version with a prerelease suffix, such as `1.2.0.rc1` or `1.2.0.beta.2`, releases a prerelease. Set it in the version file or pass it as the `version` input. Use RubyGems syntax: each dot-separated segment of the suffix starts with a letter and contains only letters and digits, or, after the first, is a number without leading zeros. `1.2.0-rc.1` fails.
+
+- `gem install` and version requirements skip it unless asked with `--pre` or the exact version.
+- The GitHub Release is marked as a prerelease and never as latest, whatever `latest:` says.
+- The changelog gets a heading for it, such as `## 1.2.0.rc1 (2026/12/19)`.
+- `release_references` stay at the latest stable release. `version_references` follow the prerelease.
+- Unless `next_version: nil`, the built-in version objects move to the next prerelease, such as `1.2.0.rc2`, whichever part `next_version:` names. A custom `increment!` receives the prerelease as `from:` and decides.
+
+To finish, set the version to `1.2.0`, for example with the `version` input. [GitHub generated notes](../changelogs.md) start at the last stable tag, so the final notes cover every prerelease.
+
+## Prerelease Channels
+
+A [channel](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#prerelease-channels) releases a prerelease from each passing build:
+
+```ruby
+RubyGemRelease::Workflow::RubyGem.new(
+  version: RubyGemRelease::Version::RubyConstant.new(path: 'lib/example/version.rb', constant: 'VERSION'),
+  changelog: RubyGemRelease::Changelog::KeepAChangelog.new,
+  channels: { next: RubyGemRelease::Channel.new }
+).install_tasks
+```
+
+The `version` input selects the release: empty releases the version file, `1.2.0` releases that version, and `next` builds the `next` channel. `Channel.new` takes:
+
+| Argument        | Default     | Meaning                                                                                               |
+| ---             | ---         | ---                                                                                                   |
+| `destinations:` | `[:github]` | Where builds go: `:github` (the GitHub Release) and `:rubygems`. With `host: nil`, use `[:rubygems]`. |
+| `keep:`         | All         | How many GitHub Releases of the channel to [keep](#keeping-channel-builds).                           |
+
+Channel names use lowercase letters, digits, and hyphens, and start with a letter. No part between hyphens may be empty or a number with leading zeros. `major`, `minor`, and `patch` are reserved. An undeclared name fails and lists the declared channels.
+
+### Channel Version and Tag
+
+The build is `<version>-<channel>.<n>`, where `<version>` is the one in the version file. It must be stable and not released yet. `n` is one more than the highest tag of that channel and version, starting at 1. Tags use Semantic Versioning, and the gem uses RubyGems syntax:
+
+| Git Tag and GitHub Release | Gem Version            |
+| ---                        | ---                    |
+| `v0.2.0-next.14`           | `0.2.0.pre.next.14`    |
+| `v0.2.0-next-gen.3`        | `0.2.0.pre.next.gen.3` |
+
+The real `0.2.0` sorts above every channel build. During a run, `INPUT_VERSION` is the channel name, and `RELEASE_CHANNEL_VERSION` and `RELEASE_VERSION` hold the gem version. A custom `prepare-command` should use `RELEASE_CHANNEL_VERSION`.
+
+### What a Channel Release Does
+
+It runs the same steps as a release, except:
+
+- Only the version file and `version_references` change, not the changelog or `release_references`. No pending notes are needed.
+- The change is committed outside any branch, and only the tag is pushed. Nothing is committed back.
+- The tag is pushed before the gem is published, because it reserves the number. If publication then fails, the tag stays and a rerun finishes the build.
+- The branch may move on during the run, as long as it still holds the built commit. It follows `branches:`, so it can build a maintenance branch.
+- A rerun reuses the tag of the commit and [reconciles that prerelease](../../RELEASING.md#verify-and-recover). A run for an older commit that the newest build already includes fails.
+- If another run pushed the tag first, the run fails: start a new one. If the stable version was released meanwhile, nothing is published.
+- Notes come from a changelog that generates them, such as [`GitHubReleaseNotes`](../changelogs.md). Otherwise they list up to 250 commit subjects since the last stable tag. With `changelog: nil`, they are the single line `Release X.Y.Z.`.
+- The GitHub Release is a prerelease, never latest, with the same gem, [assets](../assets.md), [downloads](../download.md), and [attestation](../actions/release.md#build-provenance) as a release.
+
+### Publishing Channel Gems
+
+`Channel.new(destinations: %i[github rubygems])` also pushes each build to RubyGems, with [trusted publishing](../trusted_publishing.md). `destinations: [:rubygems]` skips the GitHub Release. RubyGems versions are permanent: yanking only hides them, and `keep:` does not remove them. Every passing commit adds one.
+
+### Using Prerelease Builds
+
+From RubyGems, `gem install example --pre` installs the newest prerelease. In a Gemfile:
+
+```ruby
+gem 'example', '>= 0.2.0.pre.next' # or '0.2.0.pre.next.14' for one build
+```
+
+From GitHub only, download the newest build of the channel, since `releases/latest` skips prereleases:
+
+```sh
+tag=$(gh release list --repo owner/example --json tagName --jq '[.[].tagName | select(test("-next\\.[0-9]+$"))][0]')
+gh release download "$tag" --repo owner/example --pattern '*.gem'
+gem install ./example-*.gem
+```
+
+### Keeping Channel Builds
+
+All builds are kept by default. A failed publication leaves a channel tag without a GitHub Release, and `keep:` counts it as a build. `keep: 10` keeps the newest 10 GitHub Releases of the channel, ranked by version, then number:
+
+```ruby
+RubyGemRelease::Workflow::RubyGem.new(
+  version: RubyGemRelease::Version::RubyConstant.new(path: 'lib/example/version.rb', constant: 'VERSION'),
+  changelog: RubyGemRelease::Changelog::KeepAChangelog.new,
+  channels: { next: RubyGemRelease::Channel.new(keep: 10) }
+).install_tasks
+```
+
+- Older releases are deleted with their tags after each build. Drafts stay.
+- The current build is always kept. So is the highest build of each unreleased version, which numbers the next one. So more than 10 may remain.
+- Real releases, manual prereleases, other channels, and RubyGems versions are never touched.
+- A tag left without a release is deleted on the next run.
+- If cleanup fails, the build stays published and the run fails. Rerun it to finish.
+- `keep:` needs `:github` in `destinations:`, `contents: write`, and tag rulesets that allow deleting channel tags. It works with [immutable releases](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases), where a deleted tag name can never be reused.
+
+### Channel Caller Workflow
+
+Add `.github/workflows/next.yml` to build the channel after your `Test` workflow passes:
+
+```yaml
+name: Next
+
+on:
+  workflow_run:
+    workflows: [Test]
+    types: [completed]
+    branches: [main]
+
+concurrency:
+  group: next-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  next:
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' }}
+    permissions:
+      contents: write
+      actions: read
+    uses: dblock/ruby-gem-release/.github/workflows/release.yml@v0.12.0
+    with:
+      ruby-version: '3.4'
+      version: next
+```
+
+- The run builds the commit that was tested, from the branch `Test` ran on. To also build from a maintenance branch, list it under the trigger's `branches:` and in the workflow's `branches:`. A `workflow_run` channel run fails unless it was a push to this repository, so fork and pull request code never gets release credentials.
+- `contents: write` pushes tags and releases, and `actions: read` verifies the [recovery artifact](../actions/release.md#recovery-artifacts). Add `id-token: write` to publish to RubyGems, and both `id-token: write` and `attestations: write` to attest.
+- The concurrency group runs one build at a time, and keeps only the newest waiting one, even when that one builds another branch. Channel runs queue apart from releases.
+- Builds run in the `release` environment. Allow the default branch there. Required reviewers would have to approve every build.
+
+### Workflows with Channels
+
+Only `Workflow::RubyGem` has channels, with either the reusable workflow or the composite action. The [reviewed](reviewed_ruby_gem.md) and [semantic](semantic_ruby_gem.md) workflows reject them.
+
+## Floating Tags
+
+[Floating tags](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#floating-tags), such as `v1` and `v1.2`, point at the latest stable release of a line. They are off by default:
+
+```ruby
+RubyGemRelease::Workflow::RubyGem.new(
+  version: version,
+  changelog: changelog,
+  floating_tags: %i[major minor]
+).install_tasks
+```
+
+`%i[major minor]` moves both tags, and `%i[major]` moves only `v1`. They move after the GitHub Release is published.
+
+- A tag never moves back. Releasing `1.0.4` after `1.1.0` moves `v1.0` and leaves `v1`.
+- Prereleases and channel builds move no tags.
+- A rerun moves the tags that are left. A tag changed by someone else during the run stops it.
+- A tag at a commit with no release tag of its line is never moved. Inspect it first.
+- Tag rulesets must allow creating and updating these tags, or [preflight](../tasks.md#workflow-credentials) fails. A semantic release checks only the tags of the current version.
+- Removing `:minor` later leaves the `vX.Y` tags where they are.
+
+A custom `git:` object must implement `floating_tags!(version, kinds)`.
 
 ## Changelog
 
-The required `changelog:` object implements `release!(release)` and `prepare_next!(release)`. Choose [`KeepAChangelog`](../changelog/keep_a_changelog.md) or [`Intridea`](../changelog/intridea.md). Set `changelog: nil` to skip changelog updates; the version is still incremented.
+`changelog:` is [`KeepAChangelog` or `Intridea`](../changelogs.md), or your own object with `release!(release)` and `next!(release)`. Set `changelog: nil` to skip it.
 
-Default validation passes when the changelog has pending notes (`pending?`) or already has this version's section (`released?(release.version)`), so reruns work. It always passes with `changelog: nil`. A custom changelog must implement both queries, or you pass `validate: ->(ctx) { ... }`, which must raise on invalid state; returning `false` also fails. Calling `release!` directly fails on empty notes unless the version already has a release heading.
+Validation passes when there are pending notes (`pending?`) or a section for this version (`released?(version)`), so reruns work. A custom changelog implements both, or you pass `validate: ->(ctx) { ... }`, which raises or returns `false` to fail.
+
+An object with `generate_notes(release, source_commit:)`, such as [`GitHubReleaseNotes`](../changelogs.md), supplies the notes instead of editing a file. It is called once, and reruns reuse the saved notes.
+
+The GitHub Release uses the release's own notes, or else `changelog.notes(version)`. A missing or empty section fails before anything is published. With `changelog: nil`, the notes are the single line `Release X.Y.Z.`, on channel builds too. With a changelog without `notes`, GitHub generates them. For GitHub's notes without a changelog file, pass [`GitHubReleaseNotes`](../changelogs.md#github-release-notes).
 
 ## Package
 
-Optional `package:` defaults to [`Package::RubyGem`](../package/ruby_gem.md), which reads versions and builds reproducible gems. A custom package implements `version`, `build!(release)`, `artifact(release)`, and `built?(release)`; `gemspec` is optional.
+`package:` defaults to [`Package::RubyGem`](../packages.md). A custom one implements `version`, `build!(release)`, `artifact(release)`, and `built?(release)`. `gemspec` is optional.
 
-## Destination
+## Publisher
 
-Optional `destination:` defaults to [`Destination::RubyGems`](../destination/ruby_gems.md). A registry destination implements `authenticate!(provider:)`, `published?(release, package:)`, `publish!(release, package:)`, and `authentication`. Subclass [`Destination`](../destination.md) for a default authentication hook that keeps existing credentials.
-
-The same package and destination are used to check the prepared version and to publish, so a custom destination replaces the RubyGems checks and authentication. It must publish the exact built archive and raise on failure, so the Git push does not happen.
+`publisher:` defaults to [`Publisher::RubyGems`](../publisher.md). A custom one implements `authenticate!(provider:)`, `published?(release, package:)`, `publish!(release, package:)`, and `authentication`. Subclass [`Publisher`](../publisher.md) to keep existing credentials. It must publish the exact built archive and raise on failure, so that nothing is pushed.
 
 ## Git
 
-Optional `git:` defaults to [`SourceControl::Git`](../source_control/git.md) in the provider's directory and checked-out branch. A custom object implements `stage_changes!` (yielding to the file edits), `commit!`, `tag!`, `push!`, and `commit_next!`. Capture configures and checks Git in the checkout; installing tasks changes no Git configuration.
+`git:` defaults to [`SourceControl::Git`](../source_control/git.md) on the checked-out branch. A custom one implements `stage_changes!`, `commit!`, `tag!`, `push!`, and `commit_next!`. To [restore edited files](../actions/release.md#failed-releases) after a failure, it also implements `stage_release!` and `restore_release!`. With generated notes, `tag!` also takes `notes:`, and `tag_commit(version)` and `release_notes(version)` let reruns read the notes from the tag.
 
 ## Execution Provider
 
-Optional `provider:` defaults to [`ExecutionProvider.current`](../execution_provider.md). It supplies inputs, passes values between steps, builds execution contexts, and provides temporary storage and platform authentication. It does not choose hosting or the registry. No GitLab provider is included.
+`provider:` defaults to [`ExecutionProvider.current`](../execution.md). It supplies inputs, passes values between steps, and provides temporary storage and platform authentication. No GitLab provider is included.
 
-## Hosting
+## Release Host
 
-Optional `hosting:` defaults to [`Hosting::GitHubRelease`](../hosting/github_release.md). A custom object implements `publish!(release, package:)`, which must be safe to repeat. Set `hosting: nil` to skip hosted releases while still publishing the gem and pushing to Git.
+`host:` defaults to [`ReleaseHost::GitHub`](../release_host/github.md). A custom one implements `publish!(release, package:)`, safe to repeat, and `prune_prereleases!(channel:, keep:, current:)` for channels with `keep:`. `host: nil` still publishes the gem and pushes to Git.
 
-The hosted release uses the release's own notes when it has them, as semantic releases do. Otherwise it uses `changelog.notes(version)`, which both built-in formats implement. These notes are read before anything is published, so a missing or empty section fails before the gem is pushed. Without `notes`, or with `changelog: nil`, the platform generates the notes.
+## GitHub-Only Releases
+
+For a gem that is not on RubyGems, publish only to GitHub:
+
+```ruby
+RubyGemRelease::Workflow::RubyGem.new(
+  version: RubyGemRelease::Version::RubyConstant.new(path: 'lib/example/version.rb', constant: 'VERSION'),
+  changelog: RubyGemRelease::Changelog::KeepAChangelog.new,
+  destinations: [:github]
+).install_tasks
+```
+
+`destinations:` takes `:github` and `:rubygems`, and defaults to both. A GitHub-only release:
+
+- commits, tags, pushes, and attaches the gem to the GitHub Release;
+- does not log in to RubyGems, so it needs no trusted publisher, and `id-token: write` only for [attestations](../actions/release.md#build-provenance).
+
+[Containers](../containers.md) require `:github`. Channels list their own `destinations:`. The reviewed workflow always publishes to RubyGems.
+
+## Assets
+
+`assets:` takes a [`RubyGemRelease::Assets`](../assets.md) object, or your own with `build!(release, name:, reserved:)`, `artifacts(release)`, and `package_command`. The command runs on the release commit, after the gem and before the tag. It is required unless `download:` is set. When an SBOM is configured, `build!` also gets `sbom:`, as [SBOM](../assets.md#sbom) describes.
+
+## SBOM
+
+`sbom:` takes `{ generate: :cyclonedx }` to [generate an SBOM](../assets.md#generated-sbom), or the path of the [SBOM](../assets.md#sbom) that your build writes. It is attached to the GitHub Release and can be [attested](../actions/release.md#sbom-attestation). It requires `:github`.
+
+## Download
+
+`download:` takes an array of [download entries](../download.md), or a `RubyGemRelease::Downloads` with your own fetcher. Files arrive after the release commit and before the gem and assets are built.
 
 ## Install Tasks
 
-`install_tasks` registers the release tasks without running them or changing files. Use it instead of `Tasks.install` with manual callbacks, never both. A release runs these steps:
+`install_tasks` registers the release tasks. It runs nothing and changes no files. Do not combine it with `Tasks.install`. A release then follows the [release order](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#release-order) with the [execution steps](../actions/release.md#execution). Each process reloads the Rakefile.
 
-1. Preparation applies an explicit version, if given, and updates the changelog.
-2. In Actions, a checkpoint commits, builds, and tags, then the artifacts are saved.
-3. Publication authenticates if needed, repeats the commit, build, and tag, publishes the package, pushes the release commit and tag, and creates the hosted release.
-4. The next development version is prepared, committed, and pushed.
+`success:` and `failure:` lambdas send [notifications](../tasks.md#success-and-failure).
 
-Optional `success:` and `failure:` callbacks send notifications. `success` receives an execution context after the next version is pushed. `failure` receives a `RubyGemRelease::ReleaseFailure`, which may have no release after an early failure. A failure callback never makes a failed run succeed.
+To use `attestations`, a custom workflow implements `attestation_subjects(release)`, which returns the path of every published file. If it publishes container images, it also implements `attestation_images(release)`, which returns a hash of `registry/repository` names to index digests in hexadecimal. To attest an SBOM, it implements `attestation_sbom(release)`, which returns the path of the retained SBOM, and passes `sbom:` to its [`Environment`](environment.md).
 
-Contexts expose the workflow as `ctx.workflow`. Each process rebuilds it from the Rakefile.
+### Custom Attestation Checks
+
+Only the `publish` of the built-in workflows checks the attestations. A custom workflow, or a [custom `tasks.publish` callback](../usage.md#custom-callbacks), must do it after the files are built and before it publishes anything:
+
+```ruby
+attestation = RubyGemRelease::Workflow::Attestation.new(provider: provider)
+attestation.check_requested!
+attestation.verify!(workflow.attestation_subjects(release), images: workflow.attestation_images(release))
+```
+
+`check_requested!` fails if a requested kind was not made. `verify!` fails if a file or image differs from what was attested, and does nothing when nothing was attested. Leave out `images:` if the workflow publishes none.
 
 ## Lifecycle Hooks
 
-Use `before(stage)` and `after(stage)` hooks to add checks or file edits without replacing callbacks. See the [hook guide](hooks.md).
+Add checks or file edits with [`before(stage)` and `after(stage)`](hooks.md).
 
 ## Errors
 
-Any error stops the release. The default objects keep concurrency checks, artifact verification, recovery bundles, and build-before-tag order. If you replace an operation, keep the publication order and publish the exact built artifact.
+Any error stops the release. If you replace an object, keep the publication order and publish the exact built archive.

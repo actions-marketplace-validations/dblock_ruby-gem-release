@@ -9,22 +9,25 @@ require_relative 'workflow/environment'
 require_relative 'workflow/failure'
 require_relative 'workflow/ruby_gems_credentials'
 require_relative 'workflow/preflight'
-require_relative 'destination/ruby_gems'
+require_relative 'workflow/recovery_artifact'
+require_relative 'workflow/attestation'
+require_relative 'publisher/ruby_gems'
+require_relative 'trusted_publishers/setup'
 
 module RubyGemRelease
   class Tasks
     include Rake::DSL
 
-    def self.install(workflow: nil, package: nil, destination: Destination::RubyGems.new, provider: ExecutionProvider.current)
-      instance = new(workflow: workflow, package: package, destination: destination, provider: provider)
+    def self.install(workflow: nil, package: nil, publisher: Publisher::RubyGems.new, provider: ExecutionProvider.current)
+      instance = new(workflow: workflow, package: package, publisher: publisher, provider: provider)
       yield instance if block_given?
       instance.install
     end
 
-    def initialize(workflow: nil, package: nil, destination: Destination::RubyGems.new, provider: ExecutionProvider.current)
+    def initialize(workflow: nil, package: nil, publisher: Publisher::RubyGems.new, provider: ExecutionProvider.current)
       @workflow = workflow
       @package = package
-      @destination = destination
+      @publisher = publisher
       @provider = provider
     end
 
@@ -35,6 +38,7 @@ module RubyGemRelease
         install_publish_task
         install_result_tasks
         install_workflow_tasks
+        install_trust_tasks
       end
     end
 
@@ -82,6 +86,15 @@ module RubyGemRelease
 
     private
 
+    def install_trust_tasks
+      namespace :trust do
+        desc "Trust this repository's release workflow to publish the gem"
+        task(:add) { TrustedPublishers::Setup.new.add }
+        desc "List the gem's trusted publishers"
+        task(:list) { TrustedPublishers::Setup.new.list }
+      end
+    end
+
     def install_validate_task
       desc 'Validate release preconditions'
       task :validate do
@@ -110,14 +123,22 @@ module RubyGemRelease
 
     def install_preflight_task
       task(:preflight) do
-        with_failure_capture('release:workflow:preflight') { Workflow::Preflight.new(destination: @destination, provider: @provider).check! }
+        with_failure_capture('release:workflow:preflight') do
+          branch = @workflow.release_branch if @workflow.respond_to?(:release_branch)
+          options = { containers: (@workflow.containers if @workflow.respond_to?(:containers)),
+                      floating_tags: (@workflow.floating_tags if @workflow.respond_to?(:floating_tags)) }.compact
+          Workflow::Preflight.new(publisher: @publisher, provider: @provider, branch: branch, destinations: publication, **options).check!
+        end
       end
     end
 
     def install_workflow_context_tasks
-      install_checkpoint_task
+      install_preserve_task
+      install_verify_artifact_task
+      install_attestation_subjects_task
       install_capture_task
       install_resolve_task
+      task(:restore) { restore_release_files }
       task(:configure) { with_failure_capture('release:workflow:configure') { Workflow::Environment.new(provider: @provider).configure! } }
     end
 
@@ -136,20 +157,58 @@ module RubyGemRelease
       task(:resolve) do
         with_failure_capture('release:workflow:resolve') do
           lifecycle(:resolve_version, context('release:workflow:resolve', preparing: true), after_context: -> { context('release:workflow:resolve') }) do
-            workflow_environment.resolve!(package: @package, destination: @destination, analysis: state.analysis)
+            workflow_environment.resolve!(package: @package, publisher: @publisher, analysis: state.analysis)
           end
         end
       end
     end
 
-    def install_checkpoint_task
-      task(:checkpoint) do
-        with_failure_capture('release:workflow:checkpoint') do
-          raise 'Workflow must implement checkpoint! before publication' unless @workflow
+    def install_preserve_task
+      task(:preserve) do
+        with_failure_capture('release:workflow:preserve') do
+          raise 'Workflow must implement preserve! before publication' unless @workflow
 
-          @workflow.checkpoint!(context('release:workflow:checkpoint'))
+          @workflow.preserve!(context('release:workflow:preserve'))
         end
       end
+    end
+
+    def install_verify_artifact_task
+      task(:verify_artifact) do
+        with_failure_capture('release:workflow:verify_artifact') do
+          Workflow::RecoveryArtifact.new(provider: @provider).verify!(id: @provider.fetch('RELEASE_ARTIFACT_ID', ''))
+        end
+      end
+    end
+
+    def install_attestation_subjects_task
+      task(:attestation_subjects) do
+        with_failure_capture('release:workflow:attestation_subjects') do
+          raise 'Workflow must implement attestation_subjects to use attestations.' unless @workflow.respond_to?(:attestation_subjects)
+
+          release = context('release:workflow:attestation_subjects').release
+          images = @workflow.respond_to?(:attestation_images) ? @workflow.attestation_images(release) : {}
+          sbom = @workflow.attestation_sbom(release) if @workflow.respond_to?(:attestation_sbom)
+          Workflow::Attestation.new(provider: @provider).write!(@workflow.attestation_subjects(release), images: images, sbom: sbom)
+        end
+      end
+    end
+
+    # Where the run publishes; a prerelease channel lists its own places.
+    def publication
+      @workflow.respond_to?(:publication) ? @workflow.publication : %i[github rubygems]
+    end
+
+    def registry_publication?
+      publication.include?(:rubygems)
+    end
+
+    # A channel run prepares the version capture computed; the channel is checked first, so an undeclared one names the declared ones.
+    def check_channel_version!(selected)
+      return unless selected.empty? && Version::Channel.name?(@provider.fetch('INPUT_VERSION', ''))
+
+      channel = workflow_environment.channel
+      raise ArgumentError, "version #{channel} names a prerelease channel, but capture computed no RELEASE_CHANNEL_VERSION"
     end
 
     def workflow_environment
@@ -163,7 +222,7 @@ module RubyGemRelease
           next unless @publish
 
           ctx = context('release:publish')
-          lifecycle(:authenticate, ctx) { @destination.authenticate!(provider: @provider) } unless @workflow&.published?(ctx.release)
+          lifecycle(:authenticate, ctx) { @publisher.authenticate!(provider: @provider) } if registry_publication? && !@workflow&.published?(ctx.release)
           @publish.call(ctx)
         end
       end
@@ -220,7 +279,7 @@ module RubyGemRelease
     def context(task, preparing: false)
       snapshot = state.snapshot
       release = release_context(preparing: preparing, **snapshot, validating: task == 'release:validate')
-      @provider.context(release: release, task: task, state: state, workflow: @workflow, analysis: snapshot.fetch(:analysis))
+      @provider.context(release: release, task: task, state: state, workflow: @workflow, analysis: snapshot.fetch(:analysis), release_notes: snapshot.fetch(:release_notes))
     end
 
     def state
@@ -232,7 +291,7 @@ module RubyGemRelease
       @state
     end
 
-    def release_context(preparing: false, analysis: nil, next_version: nil, validating: false)
+    def release_context(preparing: false, analysis: nil, next_version: nil, release_notes: nil, validating: false)
       gemspec_version = @provider.fetch('GEMSPEC_VERSION')
       version = preparing ? preparation_version(gemspec_version, analysis: analysis, validating: validating) : @provider.fetch('RELEASE_VERSION')
       date = @provider.fetch('RELEASE_DATE')
@@ -240,7 +299,7 @@ module RubyGemRelease
       validate_context_versions(version, gemspec_version)
       raise ArgumentError, 'release date is required in YYYY-MM-DD format' unless date.match?(/\A\d{4}-\d{2}-\d{2}\z/)
 
-      Release.new(version: version, gemspec_version: gemspec_version, date: Date.iso8601(date), next_version: next_version, notes: analysis&.notes)
+      Release.new(version: version, gemspec_version: gemspec_version, date: Date.iso8601(date), next_version: next_version, notes: analysis&.notes || release_notes)
     end
 
     def preparation_version(gemspec_version, analysis: nil, validating: false)
@@ -250,7 +309,9 @@ module RubyGemRelease
 
         raise ArgumentError, 'semantic analysis selected no release'
       end
-      selected = @provider.fetch('INPUT_VERSION', '')
+      selected = Workflow::Environment.selected_version(@provider)
+      check_channel_version!(selected)
+
       selected.empty? ? gemspec_version : selected
     end
 
@@ -258,11 +319,12 @@ module RubyGemRelease
       phase = @provider.fetch('RELEASE_FAILED_STEP_ID', 'unknown')
       error = Workflow::Failure.error_for(phase, provider: @provider) unless phase == 'unknown'
       safe_state, snapshot = failure_snapshot
-      execution = @provider.context(release: failure_release_context(**snapshot), task: 'release:failure', state: safe_state, workflow: @workflow, analysis: snapshot.fetch(:analysis))
+      execution = @provider.context(release: failure_release_context(**snapshot), task: 'release:failure', state: safe_state, workflow: @workflow,
+                                    analysis: snapshot.fetch(:analysis), release_notes: snapshot.fetch(:release_notes))
       ReleaseFailure.new(phase: phase, error: error, context: execution)
     end
 
-    def failure_release_context(analysis: nil, next_version: nil)
+    def failure_release_context(analysis: nil, next_version: nil, release_notes: nil)
       gemspec_version = @provider.fetch('GEMSPEC_VERSION', nil)
       date = @provider.fetch('RELEASE_DATE', '')
       return unless gemspec_version && date.match?(/\A\d{4}-\d{2}-\d{2}\z/)
@@ -270,7 +332,7 @@ module RubyGemRelease
       version = @provider.fetch('RELEASE_VERSION', '')
       version = preparation_version(gemspec_version, analysis: analysis) if version.empty?
       validate_context_versions(version, gemspec_version)
-      Release.new(version: version, gemspec_version: gemspec_version, date: Date.iso8601(date), next_version: next_version, notes: analysis&.notes)
+      Release.new(version: version, gemspec_version: gemspec_version, date: Date.iso8601(date), next_version: next_version, notes: analysis&.notes || release_notes)
     rescue ArgumentError
       nil
     end
@@ -288,7 +350,14 @@ module RubyGemRelease
     rescue StandardError => e
       details = @workflow.respond_to?(:failure_details) ? @workflow.failure_details(e) : {}
       Workflow::Failure.capture!(@provider.step_id(task), e, provider: @provider, **details)
+      restore_release_files
       raise
+    end
+
+    def restore_release_files
+      @workflow.restore_release! if @workflow.respond_to?(:restore_release!)
+    rescue StandardError => e
+      warn "Restoring the release files failed. #{e.message}"
     end
 
     def lifecycle(stage, ctx, **, &)
@@ -302,9 +371,9 @@ module RubyGemRelease
     end
 
     def validate_context_versions(*versions)
-      pattern = Version::RubyConstant::PATTERN
+      pattern = Version::Components::WITH_PRERELEASE
       versions.compact.each do |value|
-        raise ArgumentError, "invalid version: #{value.inspect}; expected MAJOR.MINOR.PATCH" unless value.is_a?(String) && pattern.match?(value)
+        raise ArgumentError, "invalid version: #{value.inspect}; #{Version::Components::MESSAGE}" unless value.is_a?(String) && pattern.match?(value)
       end
     end
   end

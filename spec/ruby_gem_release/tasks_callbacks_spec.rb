@@ -23,6 +23,34 @@ RSpec.describe RubyGemRelease::Tasks do
     expect(Rake::Task.task_defined?('release:version:read')).to be(false)
   end
 
+  it 'verifies the recovery artifact with the uploaded artifact ID', :aggregate_failures do
+    verifier = instance_double(RubyGemRelease::Workflow::RecoveryArtifact, verify!: nil)
+    allow(RubyGemRelease::Workflow::RecoveryArtifact).to receive(:new).and_return(verifier)
+    ENV['RELEASE_ARTIFACT_ID'] = '7'
+    described_class.install
+    Rake::Task['release:workflow:verify_artifact'].invoke
+    expect(RubyGemRelease::Workflow::RecoveryArtifact).to have_received(:new).with(provider: an_instance_of(RubyGemRelease::ExecutionProvider))
+    expect(verifier).to have_received(:verify!).with(id: '7')
+  end
+
+  it 'writes the attestation subjects that the workflow lists for the release', :aggregate_failures do
+    Dir.mktmpdir do |directory|
+      gem = File.join(directory, 'example-2.0.0.gem').tap { |path| File.write(path, 'gem') }
+      workflow = Struct.new(:paths) do
+        def attestation_subjects(release) = release.version == '2.0.0' ? paths : []
+      end.new([gem])
+      ENV['RELEASE_DATA_DIR'] = directory
+      described_class.install(workflow: workflow)
+      expect { Rake::Task['release:workflow:attestation_subjects'].invoke }.to output(/example-2.0.0.gem/).to_stdout
+      expect(File.read(File.join(directory, 'release-attestation-subjects.txt'))).to eq("#{Digest::SHA256.hexdigest('gem')}  example-2.0.0.gem\n")
+    end
+  end
+
+  it 'requires a workflow that lists attestation subjects' do
+    described_class.install
+    expect { Rake::Task['release:workflow:attestation_subjects'].invoke }.to raise_error(RuntimeError, /must implement attestation_subjects/)
+  end
+
   it 'does not require release metadata for absent result callbacks' do
     %w[RELEASE_VERSION GEMSPEC_VERSION RELEASE_DATE].each { |key| ENV.delete(key) }
     described_class.install
@@ -59,8 +87,8 @@ RSpec.describe RubyGemRelease::Tasks do
   it 'delivers validation exceptions to the failure callback' do
     Dir.mktmpdir do |directory|
       ENV['RUNNER_TEMP'] = directory
-      ENV['RELEASE_FAILED_STEP_ID'] = 'validate_release'
-      ENV['RELEASE_STEP_ID'] = 'validate_release'
+      ENV['RELEASE_FAILED_STEP_ID'] = 'validate'
+      ENV['RELEASE_STEP_ID'] = 'validate'
       ENV['GITHUB_ACTIONS'] = 'true'
       received = nil
       described_class.install do |tasks|
@@ -69,7 +97,7 @@ RSpec.describe RubyGemRelease::Tasks do
       end
       expect { Rake::Task['release:validate'].invoke }.to raise_error(ArgumentError, 'invalid changelog')
       Rake::Task['release:failure'].invoke
-      expect(received).to have_attributes(phase: 'validate_release', error: have_attributes(message: 'invalid changelog', original_class: 'ArgumentError'))
+      expect(received).to have_attributes(phase: 'validate', error: have_attributes(message: 'invalid changelog', original_class: 'ArgumentError'))
     end
   end
 
@@ -81,8 +109,8 @@ RSpec.describe RubyGemRelease::Tasks do
   end
 
   it 'retains the enclosing validation identity and history when a command invokes another callback' do
-    ENV.update('GITHUB_ACTIONS' => 'true', 'RELEASE_STEP_ID' => 'validate_release',
-               'RELEASE_STEPS_JSON' => JSON.generate('capture_release_context' => { 'outcome' => 'success', 'conclusion' => 'success' }))
+    ENV.update('GITHUB_ACTIONS' => 'true', 'RELEASE_STEP_ID' => 'validate',
+               'RELEASE_STEPS_JSON' => JSON.generate('capture' => { 'outcome' => 'success', 'conclusion' => 'success' }))
     received = nil
     described_class.install do |tasks|
       tasks.success { |ctx| received = ctx }
@@ -92,9 +120,9 @@ RSpec.describe RubyGemRelease::Tasks do
       end
     end
     Rake::Task['release:validate'].invoke
-    expect(received.step.id).to eq('validate_release')
-    expect(received.steps.fetch('capture_release_context').outcome).to eq('success')
-    expect(received.steps).not_to have_key('validate_release')
+    expect(received.step.id).to eq('validate')
+    expect(received.steps.fetch('capture').outcome).to eq('success')
+    expect(received.steps).not_to have_key('validate')
   end
 
   it 'starts release preparation with the current version and date' do
@@ -178,10 +206,21 @@ RSpec.describe RubyGemRelease::Tasks do
     end.not_to raise_error
   end
 
-  it 'rejects invalid version arguments' do
+  it 'rejects invalid version arguments, including hyphenated prereleases', :aggregate_failures do
     described_class.install
     ENV['GEMSPEC_VERSION'] = 'invalid'
     expect { Rake::Task['release:prepare'].invoke }.to raise_error(ArgumentError, /invalid version/)
+    Rake::Task['release:prepare'].reenable
+    ENV['GEMSPEC_VERSION'] = '2.0.0-rc.1'
+    expect { Rake::Task['release:prepare'].invoke }.to raise_error(ArgumentError, /invalid version: "2.0.0-rc.1"; expected MAJOR.MINOR.PATCH or a prerelease/)
+  end
+
+  it 'gives callbacks a prerelease release context' do
+    ENV.update('RELEASE_VERSION' => '2.0.0.rc1', 'GEMSPEC_VERSION' => '2.0.0.rc1')
+    versions = []
+    described_class.install { |tasks| tasks.publish { |ctx| versions << ctx.release.version } }
+    Rake::Task['release:publish'].invoke
+    expect(versions).to eq(['2.0.0.rc1'])
   end
 
   it 'rejects missing and malformed dates' do
@@ -222,8 +261,8 @@ RSpec.describe RubyGemRelease::Tasks do
     Dir.mktmpdir do |runner_temp|
       received = nil
       ENV['RUNNER_TEMP'] = runner_temp
-      ENV['RELEASE_FAILED_STEP_ID'] = 'publish_release'
-      ENV['RELEASE_STEP_ID'] = 'publish_release'
+      ENV['RELEASE_FAILED_STEP_ID'] = 'publish'
+      ENV['RELEASE_STEP_ID'] = 'publish'
       ENV['GITHUB_ACTIONS'] = 'true'
       described_class.install do |tasks|
         tasks.publish { raise 'publication failed' }
@@ -231,7 +270,7 @@ RSpec.describe RubyGemRelease::Tasks do
       end
       expect { Rake::Task['release:publish'].invoke }.to raise_error('publication failed')
       Rake::Task['release:failure'].invoke
-      expect(received).to have_attributes(phase: 'publish_release', context: have_attributes(release: have_attributes(version: '2.0.0', gemspec_version: '1.2.3')))
+      expect(received).to have_attributes(phase: 'publish', context: have_attributes(release: have_attributes(version: '2.0.0', gemspec_version: '1.2.3')))
       expect(received.error).to have_attributes(original_class: 'RuntimeError', message: 'publication failed')
     end
   end
@@ -240,12 +279,12 @@ RSpec.describe RubyGemRelease::Tasks do
     received = nil
     ENV.delete('RELEASE_DATE')
     ENV.delete('RUNNER_TEMP')
-    ENV['RELEASE_FAILED_STEP_ID'] = 'capture_release_context'
+    ENV['RELEASE_FAILED_STEP_ID'] = 'capture'
     described_class.install do |tasks|
       tasks.failure { |failure| received = failure }
     end
     Rake::Task['release:failure'].invoke
-    expect(received).to have_attributes(phase: 'capture_release_context', error: nil, context: have_attributes(release: nil))
+    expect(received).to have_attributes(phase: 'capture', error: nil, context: have_attributes(release: nil))
   end
 
   it 'attributes errors to the enclosing Actions step even when it invokes a different task' do
@@ -261,7 +300,7 @@ RSpec.describe RubyGemRelease::Tasks do
       Rake::Task['release:failure'].invoke
       expect(received.phase).to eq('custom_prepare')
       expect(received.context.step.id).to eq('notify_failure')
-      expect(received.context).to be_an_instance_of(RubyGemRelease::ExecutionContext::GitHub)
+      expect(received.context).to be_an_instance_of(RubyGemRelease::ReleaseHookContext::GitHub)
       expect(received.error.message).to eq('custom command failed')
     end
   end
@@ -282,7 +321,7 @@ RSpec.describe RubyGemRelease::Tasks do
     expect(received.release.next_version).to eq('2.0.1')
     expect(received.step.id).to eq('release:success')
     expect(received.workflow).to be_nil
-    expect(received).to be_an_instance_of(RubyGemRelease::ExecutionContext)
+    expect(received).to be_an_instance_of(RubyGemRelease::ReleaseHookContext)
   end
 
   it 'rejects false validation results through the injected provider without emitting a skip' do
@@ -296,7 +335,7 @@ RSpec.describe RubyGemRelease::Tasks do
       end
     end
     expect { Rake::Task['release:validate'].invoke }.to raise_error(ArgumentError, /validation failed/)
-    expect(received).to be_an_instance_of(RubyGemRelease::ExecutionContext)
+    expect(received).to be_an_instance_of(RubyGemRelease::ReleaseHookContext)
     expect(received.release.version).to eq('3.0.0')
   end
 
@@ -313,7 +352,7 @@ RSpec.describe RubyGemRelease::Tasks do
       Rake::Task['release:workflow:failure_phase'].invoke
       Rake::Task['release:failure'].invoke
       expect(received).to have_attributes(phase: 'release:publish', error: have_attributes(message: 'custom provider failure'))
-      expect(received.context).to be_an_instance_of(RubyGemRelease::ExecutionContext)
+      expect(received.context).to be_an_instance_of(RubyGemRelease::ReleaseHookContext)
       expect(File.stat(File.join(directory, 'ruby-gem-release-failure.json')).mode & 0o777).to eq(0o600)
     end
   end
@@ -323,7 +362,7 @@ RSpec.describe RubyGemRelease::Tasks do
       path = File.join(directory, 'state.json')
       decision = RubyGemRelease::SemanticRelease::Decision.new(head: 'a' * 40, last_release: nil, commits: [],
                                                                release_type: 'minor', version: '2.0.0', notes: 'Original notes.')
-      values = { next_version: '2.0.1', analysis: decision.to_h }
+      values = { next_version: '2.0.1', analysis: decision.to_h, release_notes: nil }
       File.write(path, JSON.generate(values))
       ENV['RELEASE_STATE_FILE'] = path
       allow(File).to receive(:read).and_call_original
@@ -342,17 +381,17 @@ RSpec.describe RubyGemRelease::Tasks do
     Dir.mktmpdir do |directory|
       path = File.join(directory, 'state.json')
       File.write(path, '{')
-      ENV.update('GITHUB_ACTIONS' => 'true', 'RUNNER_TEMP' => directory, 'RELEASE_STATE_FILE' => path, 'RELEASE_STEP_ID' => 'publish_release', 'RELEASE_FAILED_STEP_ID' => 'publish_release')
+      ENV.update('GITHUB_ACTIONS' => 'true', 'RUNNER_TEMP' => directory, 'RELEASE_STATE_FILE' => path, 'RELEASE_STEP_ID' => 'publish', 'RELEASE_FAILED_STEP_ID' => 'publish')
       received = nil
       described_class.install do |tasks|
         tasks.publish { raise 'must not run' }
         tasks.failure { |failure| received = failure }
       end
       expect { Rake::Task['release:publish'].invoke }.to raise_error(JSON::ParserError)
-      ENV['RELEASE_STEP_ID'] = 'release_failure_callback'
+      ENV['RELEASE_STEP_ID'] = 'failure'
       expect { Rake::Task['release:failure'].invoke }.to output(/Unable to read release state/).to_stderr
       expect(received.error.original_class).to eq('JSON::ParserError')
-      expect(received.context).to have_attributes(step: have_attributes(id: 'release_failure_callback'), release: have_attributes(version: '2.0.0', next_version: nil))
+      expect(received.context).to have_attributes(step: have_attributes(id: 'failure'), release: have_attributes(version: '2.0.0', next_version: nil))
     end
   end
 

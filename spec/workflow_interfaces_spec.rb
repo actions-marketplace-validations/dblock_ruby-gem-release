@@ -4,21 +4,31 @@ require 'spec_helper'
 require 'yaml'
 require 'open3'
 require 'tmpdir'
+require 'ruby-gem-release/workflow/attestation'
 
 RSpec.describe 'Release interface contracts' do
   shared_examples 'a release interface' do
-    it 'captures after setup, validates before edits, and uses normal failure gating downstream' do
+    it 'captures after setup, validates the prepared edits, and uses normal failure gating downstream' do
       setup = steps.index { |step| step['uses'].to_s.start_with?('ruby/setup-ruby@') }
-      capture = steps.index { |step| step['id'] == 'capture_release_context' }
-      validation = steps.index { |step| step['id'] == 'validate_release' }
+      capture = steps.index { |step| step['id'] == 'capture' }
+      validation = steps.index { |step| step['id'] == 'validate' }
       expect(capture).to be > setup
-      expect(validation).to be > capture
-      %w[prepare_release resolve_prepared_version test_release checkpoint_release publish_release
-         preserve_release_artifacts prepare_next_development_iteration release_success_callback].each do |id|
+      expect(validation).to be > steps.index { |step| step['id'] == 'prepare' }
+      expect(steps.index { |step| step['id'] == 'prepare' }).to be > capture
+      %w[resolve_version test_release preserve publish
+         upload_artifacts verify_release_artifacts next success].each do |id|
         step = steps.find { |item| item['id'] == id }
         expect(steps.index(step)).to be > validation
-        expect(step.fetch('if', '${{ success() }}')).to eq('${{ success() }}')
+        expect(step.fetch('if', '${{ success() }}').delete_suffix(" && #{not_dry_run} }}").delete_suffix(' }}')).to eq('${{ success()').or eq("${{ #{not_dry_run}")
       end
+    end
+
+    it 'builds and preserves the release in a dry run, then stops before publication', :aggregate_failures do
+      built = %w[check_release_prerequisites prepare validate resolve_version test_release preserve upload_artifacts]
+      built.each { |id| expect(steps.find { |step| step['id'] == id }['if']).to be_nil }
+      after = steps.drop(steps.index { |step| step['id'] == 'upload_artifacts' } + 1)
+      expect(after.reject { |step| step['id'] == 'restore_release_files' }.map { |step| step['if'] }).to all(include(not_dry_run))
+      expect(steps.find { |step| step['id'] == 'upload_artifacts' }.dig('with', 'name')).to start_with('${{ inputs.dry-run').and include("&& 'dry-run-' || '' }}release-gem-")
     end
 
     it 'checks release prerequisites after capture, before validation, edits, or publication' do
@@ -27,8 +37,21 @@ RSpec.describe 'Release interface contracts' do
       expect(preflight.dig('env', 'RELEASE_STEP_ID')).to eq('check_release_prerequisites')
       expect(preflight.dig('env', 'GH_TOKEN')).to eq('${{ github.token }}')
       expect(preflight.fetch('if', '${{ success() }}')).to eq('${{ success() }}')
-      expect(steps.index(preflight)).to be > steps.index { |step| step['id'] == 'capture_release_context' }
-      expect(steps.index(preflight)).to be < steps.index { |step| step['id'] == 'validate_release' }
+      expect(steps.index(preflight)).to be > steps.index { |step| step['id'] == 'capture' }
+      expect(steps.index(preflight)).to be < steps.index { |step| step['id'] == 'validate' }
+    end
+
+    it 'restores the release files after any failure, including a dry run, before reporting it' do
+      restore = steps.find { |step| step['id'] == 'restore_release_files' }
+      expect(restore.fetch('run')).to eq('bundle exec rake release:workflow:restore')
+      expect(restore.fetch('if')).to eq("${{ failure() && steps.setup_ruby.outcome == 'success' }}")
+      expect(steps.index(restore)).to be < steps.index { |step| step['id'] == 'determine_release_failure_phase' }
+    end
+
+    it 'passes the GitHub token to preparation, where generated release notes are requested, and to preservation, which downloads files' do
+      %w[prepare preserve publish].each do |id|
+        expect(steps.find { |step| step['id'] == id }.dig('env', 'GH_TOKEN')).to eq('${{ github.token }}')
+      end
     end
 
     it 'transports enclosing step identities and observed history to configurable commands' do
@@ -40,36 +63,73 @@ RSpec.describe 'Release interface contracts' do
 
     it 'prepares explicitly selected input artifacts before capture and preserves additional paths before publication' do
       preparation = steps.find { |step| step['id'] == 'prepare_input_artifacts' }
-      expect(steps.index(preparation)).to be < steps.index { |step| step['id'] == 'capture_release_context' }
-      first_task = steps.index { |step| %w[configure_release_inputs capture_release_context].include?(step['id']) }
+      expect(steps.index(preparation)).to be < steps.index { |step| step['id'] == 'capture' }
+      first_task = steps.index { |step| %w[configure_release_inputs capture].include?(step['id']) }
       expect(steps.index(preparation)).to be < first_task
-      expect(preparation.fetch('if')).to eq("${{ inputs.prepare-artifacts != '' }}")
-      expect(preparation.dig('env', 'RELEASE_COMMAND')).to eq('${{ inputs.prepare-artifacts }}')
-      preservation = steps.find { |step| step['id'] == 'preserve_release_artifacts' }
+      expect(preparation.fetch('if')).to eq("${{ inputs.prepare-artifacts-command != '' }}")
+      expect(preparation.dig('env', 'RELEASE_COMMAND')).to eq('${{ inputs.prepare-artifacts-command }}')
+      expect(preparation.fetch('run')).to start_with('SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" ')
+      preservation = steps.find { |step| step['id'] == 'upload_artifacts' }
       expect(preservation.dig('with', 'path')).to include('${{ inputs.artifacts }}', '${{ runner.temp }}/release.bundle')
     end
 
+    it 'verifies the uploaded recovery artifact by its ID after the upload and before publication', :aggregate_failures do
+      verification = steps.find { |step| step['id'] == 'verify_release_artifacts' }
+      expect(verification.fetch('run')).to eq('bundle exec rake release:workflow:verify_artifact')
+      expect(verification.fetch('env')).to eq('GH_TOKEN' => '${{ github.token }}', 'RELEASE_ARTIFACT_ID' => '${{ steps.upload_artifacts.outputs.artifact-id }}',
+                                              'RELEASE_STEP_ID' => 'verify_release_artifacts')
+      expect(steps.index(verification)).to eq(steps.index { |step| step['id'] == 'upload_artifacts' } + 1)
+      expect(steps.index(verification)).to eq(steps.index { |step| step['id'] == 'list_attestation_subjects' } - 1)
+    end
+
+    it 'attests the verified release files only when asked, after artifact verification and right before publication', :aggregate_failures do
+      ids = %w[verify_release_artifacts list_attestation_subjects attest_release_artifacts attest_release_sbom publish]
+      first = steps.index { |step| step['id'] == ids.first }
+      expect(steps[first, ids.size].map { |step| step['id'] }).to eq(ids)
+      subjects, provenance, sbom, publication = steps[first + 1, 4]
+      provenance_asked = "contains(inputs.attestations, 'build-provenance')"
+      sbom_asked = "contains(inputs.attestations, 'sbom')"
+      expect([subjects, provenance, sbom].map { |step| step.fetch('if') })
+        .to eq(["(#{provenance_asked} || #{sbom_asked})", provenance_asked, sbom_asked].map { |asked| "${{ #{asked} && #{not_dry_run} }}" })
+      expect(subjects.fetch('run')).to eq('bundle exec rake release:workflow:attestation_subjects')
+      expect(subjects.dig('env', 'RELEASE_STEP_ID')).to eq('list_attestation_subjects')
+      expect(publication.fetch('env')).to include(
+        'RELEASE_ATTESTATIONS' => "${{ steps.attest_release_artifacts.outputs.attestation-id != '' && 'build-provenance' || '' }} " \
+                                  "${{ steps.attest_release_sbom.outputs.attestation-id != '' && 'sbom' || '' }}",
+        'RELEASE_ATTESTATION_URL' => '${{ steps.attest_release_artifacts.outputs.attestation-url }}',
+        'RELEASE_SBOM_ATTESTATION_URL' => '${{ steps.attest_release_sbom.outputs.attestation-url }}'
+      )
+    end
+
+    it 'signs the SBOM for the same subjects from a path that is never empty', :aggregate_failures do
+      provenance, sbom = %w[attest_release_artifacts attest_release_sbom].map { |id| steps.find { |step| step['id'] == id } }
+      subjects = { 'subject-checksums' => "${{ runner.temp }}/#{RubyGemRelease::Workflow::Attestation::FILE}" }
+      expect([provenance, sbom].map { |step| step.fetch('uses') }).to all(eq('actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6'))
+      expect(provenance.fetch('with')).to eq(subjects)
+      expect(sbom.fetch('with')).to eq(subjects.merge('sbom-path' => "${{ runner.temp }}/#{RubyGemRelease::Workflow::Attestation::SBOM_FILE}"))
+    end
+
     it 'requires artifacts before publication and handles failures after Ruby setup' do
-      artifacts = steps.find { |step| step['id'] == 'preserve_release_artifacts' }
+      artifacts = steps.find { |step| step['id'] == 'upload_artifacts' }
       expect(artifacts.fetch('if', '')).not_to include('always()')
       expect(artifacts.dig('with', 'if-no-files-found')).to eq('error')
-      expect(steps.index(artifacts)).to be > steps.index { |step| step['id'] == 'checkpoint_release' }
-      expect(steps.index(artifacts)).to be < steps.index { |step| step['id'] == 'publish_release' }
+      expect(steps.index(artifacts)).to be > steps.index { |step| step['id'] == 'preserve' }
+      expect(steps.index(artifacts)).to be < steps.index { |step| step['id'] == 'publish' }
       phase = steps.find { |step| step['id'] == 'determine_release_failure_phase' }
-      failure = steps.find { |step| step['id'] == 'release_failure_callback' }
+      failure = steps.find { |step| step['id'] == 'failure' }
       expect(phase.dig('env', 'RELEASE_STEPS_JSON')).to eq('${{ toJSON(steps) }}')
       expect(phase.fetch('run')).to eq('bundle exec rake release:workflow:failure_phase')
       expect(steps.index(phase)).to be < steps.index(failure)
       expect(failure.fetch('if')).to include("failure() && steps.setup_ruby.outcome == 'success'")
       expect(failure.dig('env', 'RELEASE_FAILED_STEP_ID')).to be_nil
-      success = steps.find { |step| step['id'] == 'release_success_callback' }
-      expect(success.fetch('if')).to eq('${{ success() }}')
-      expect(steps.index(success)).to be > steps.index { |step| step['id'] == 'prepare_next_development_iteration' }
+      success = steps.find { |step| step['id'] == 'success' }
+      expect(success.fetch('if')).to eq("${{ success() && #{not_dry_run} }}")
+      expect(steps.index(success)).to be > steps.index { |step| step['id'] == 'next' }
     end
 
     it 'propagates validation command errors without interpreting an output decision' do
       Dir.mktmpdir do |directory|
-        _output, _error, status = run_step('validate_release', directory: directory, command: 'echo invalid >&2; exit 7')
+        _output, _error, status = run_step('validate', directory: directory, command: 'echo invalid >&2; exit 7')
         expect(status.exitstatus).to eq(7)
         expect(File.read(File.join(directory, 'output'))).to eq('')
         expect(File).not_to exist(File.join(directory, 'summary'))
@@ -78,7 +138,7 @@ RSpec.describe 'Release interface contracts' do
 
     it 'accepts a successful validation command without any output protocol' do
       Dir.mktmpdir do |directory|
-        _output, error, status = run_step('validate_release', directory: directory, command: 'true')
+        _output, error, status = run_step('validate', directory: directory, command: 'true')
         expect(status.success?).to be(true), error
         expect(File.read(File.join(directory, 'output'))).to eq('')
       end
@@ -86,23 +146,23 @@ RSpec.describe 'Release interface contracts' do
 
     it 'propagates a custom command failure through the actual shell wrapper' do
       Dir.mktmpdir do |directory|
-        _output, _error, status = run_step('prepare_release', directory: directory, command: 'exit 7')
+        _output, _error, status = run_step('prepare', directory: directory, command: 'exit 7')
         expect(status.exitstatus).to eq(7)
       end
     end
 
     it 'invokes configured validators on every attempt' do
-      prepare = steps.find { |step| step['id'] == 'prepare_release' }
+      prepare = steps.find { |step| step['id'] == 'prepare' }
       expect(prepare['if']).to be_nil
       Dir.mktmpdir do |directory|
         command = 'echo ran >> "$RUNNER_TEMP/validated"'
         2.times do
-          _output, error, status = run_step('validate_release', directory: directory, command: command)
+          _output, error, status = run_step('validate', directory: directory, command: command)
           expect(status.success?).to be(true), error
           expect(File.read(File.join(directory, 'output'))).to eq('')
         end
         expect(File.read(File.join(directory, 'validated'))).to eq("ran\nran\n")
-        _output, _error, status = run_step('validate_release', directory: directory, command: 'exit 7')
+        _output, _error, status = run_step('validate', directory: directory, command: 'exit 7')
         expect(status.exitstatus).to eq(7)
       end
     end
@@ -124,7 +184,25 @@ RSpec.describe 'Release interface contracts' do
     let(:workflow) { YAML.load_file('.github/workflows/release.yml') }
     let(:steps) { workflow.fetch('jobs').fetch('release').fetch('steps') }
 
+    let(:not_dry_run) { '!inputs.dry-run' }
+
     it_behaves_like 'a release interface'
+
+    it 'keeps attestations off by default' do
+      expect(workflow.dig(true, 'workflow_call', 'inputs', 'attestations')).to include('type' => 'string', 'default' => '')
+      expect(workflow.dig('jobs', 'release', 'env', 'INPUT_ATTESTATIONS')).to eq('${{ inputs.attestations }}')
+    end
+
+    it 'releases a channel named by the version in its own concurrency group, from the commit CI tested', :aggregate_failures do
+      expect(workflow.dig(true, 'workflow_call', 'inputs', 'version', 'description')).to include('declared prerelease channel such as next')
+      expect(workflow.dig(true, 'workflow_call', 'inputs').keys).not_to include('prerelease-channel')
+      expect(workflow.dig('concurrency', 'group')).to eq("ruby-gem-release-${{ github.repository }}${{ inputs.version >= 'a' && format('-{0}', inputs.version) || '' }}")
+      source = steps[steps.index { |step| step['id'] == 'checkout' } - 1]
+      expect(source).to include('name' => 'Check Channel Source')
+      expect(source.fetch('if')).to include("inputs.version >= 'a' && github.event_name == 'workflow_run'", "github.event.workflow_run.event != 'push' || github.event.workflow_run.head_repository.full_name != github.repository")
+      checkout = steps.find { |step| step['id'] == 'checkout' }
+      expect(checkout.fetch('with')).to include('fetch-depth' => 0, 'ref' => "${{ inputs.version >= 'a' && github.event.workflow_run.head_sha || '' }}")
+    end
 
     it 'passes the configured timezone to the release job' do
       expect(workflow.dig('jobs', 'release', 'env', 'TZ')).to eq('${{ inputs.timezone }}')
@@ -132,20 +210,58 @@ RSpec.describe 'Release interface contracts' do
 
     it 'installs and runs every job in the selected Gemfile', :aggregate_failures do
       expect(workflow.fetch(true).dig('workflow_call', 'inputs', 'gemfile')).to include('type' => 'string', 'default' => 'Gemfile')
-      %w[preflight release].each do |job|
-        expect(workflow.dig('jobs', job, 'env', 'BUNDLE_GEMFILE')).to eq('${{ inputs.gemfile }}')
-      end
+      expect(workflow.dig('jobs', 'release', 'env', 'BUNDLE_GEMFILE')).to eq('${{ inputs.gemfile }}')
     end
 
-    it 'runs only the prerequisite checks in the release environment for a dry run', :aggregate_failures do
+    it 'runs a dry run as the release job in the release environment', :aggregate_failures do
       expect(workflow.dig(true, 'workflow_call', 'inputs', 'dry-run')).to include('type' => 'boolean', 'default' => false)
-      expect(workflow.dig('jobs', 'release', 'if')).to eq('${{ !inputs.dry-run }}')
-      preflight = workflow.dig('jobs', 'preflight')
-      expect(preflight).to include('if' => '${{ inputs.dry-run }}', 'environment' => 'release')
-      expect(preflight.dig('env', 'RUBYGEMS_OWNER_ID')).to eq('${{ inputs.rubygems-owner }}')
-      expect(preflight.fetch('steps').map { |step| step['run'] }.compact).to eq(['bundle exec rake release:workflow:capture', 'bundle exec rake release:workflow:preflight'])
-      expect(preflight.fetch('env')).to eq(workflow.dig('jobs', 'release', 'env'))
-      expect(preflight.fetch('steps').last).to eq(steps.find { |step| step['id'] == 'check_release_prerequisites' })
+      expect(workflow.fetch('jobs').keys).to eq(['release'])
+      expect(workflow.dig('jobs', 'release')).to include('environment' => 'release')
+      expect(workflow.dig('jobs', 'release')).not_to have_key('if')
+    end
+
+    context 'with runner options' do
+      let(:system_setup) { steps.find { |step| step['id'] == 'set_up_system' } }
+
+      def run_system_setup(command, environment = {})
+        values = ENV.to_h.slice('PATH', 'HOME').merge(system_setup.fetch('env')).merge('RELEASE_SYSTEM_SETUP' => command).merge(environment)
+        Open3.capture3(values, 'sh', '-e', '-c', system_setup.fetch('run'), unsetenv_others: true)
+      end
+
+      it 'keeps ubuntu-latest without a container by default', :aggregate_failures do
+        inputs = workflow.dig(true, 'workflow_call', 'inputs')
+        expect(inputs.fetch('runs-on')).to include('type' => 'string', 'default' => 'ubuntu-latest')
+        expect(inputs.fetch('container')).to include('type' => 'string', 'default' => '')
+        expect(inputs.fetch('system-setup-command')).to include('type' => 'string', 'default' => '')
+        expect(workflow.dig('jobs', 'release')).to include('runs-on' => '${{ inputs.runs-on }}', 'container' => '${{ inputs.container }}')
+      end
+
+      it 'refuses self-hosted runners, keeps the container search path, and sets up the system before checkout', :aggregate_failures do
+        first = steps.first(5)
+        expect(first[0]).to include('if' => "${{ runner.environment != 'github-hosted' }}", 'shell' => 'sh')
+        expect(first[0].fetch('run')).to include('exit 1')
+        expect(first[1]).to include('if' => "${{ inputs.container != '' }}", 'shell' => 'sh', 'run' => 'echo "$PATH" >> "$GITHUB_PATH"')
+        expect(first[2]).to eq(system_setup)
+        expect(first[3]).to include('name' => 'Check Channel Source', 'shell' => 'sh')
+        expect(first[4].fetch('uses')).to start_with('actions/checkout@')
+        expect(system_setup).to include('if' => "${{ inputs.system-setup-command != '' }}", 'shell' => 'sh')
+        expect(system_setup.fetch('env')).to eq('RELEASE_SYSTEM_SETUP' => '${{ inputs.system-setup-command }}')
+      end
+
+      it 'runs the system setup command with sh without runner credentials', :aggregate_failures do
+        credentials = { 'ACTIONS_ID_TOKEN_REQUEST_TOKEN' => 'secret', 'ACTIONS_ID_TOKEN_REQUEST_URL' => 'https://example.test', 'ACTIONS_RUNTIME_TOKEN' => 'secret', 'KEPT' => 'kept' }
+        output, error, status = run_system_setup('echo "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-none} ${ACTIONS_ID_TOKEN_REQUEST_URL:-none} ${ACTIONS_RUNTIME_TOKEN:-none} $KEPT"', credentials)
+        expect(status.success?).to be(true), error
+        expect(output).to eq("none none none kept\n")
+      end
+
+      it 'fails the job when the system setup command fails or uses an unset variable', :aggregate_failures do
+        _output, _error, status = run_system_setup('false; echo unreachable')
+        expect(status.exitstatus).to eq(1)
+        _output, error, status = run_system_setup('echo "$UNSET_VARIABLE"')
+        expect(status.success?).to be(false)
+        expect(error).to include('UNSET_VARIABLE')
+      end
     end
 
     it 'lets this repository dispatch a dry run of its own release' do
@@ -159,7 +275,30 @@ RSpec.describe 'Release interface contracts' do
     let(:workflow) { YAML.load_file('action.yml') }
     let(:steps) { workflow.fetch('runs').fetch('steps') }
 
+    let(:not_dry_run) { "inputs.dry-run != 'true'" }
+
     it_behaves_like 'a release interface'
+
+    it 'accepts only true or false as dry-run, before anything else runs', :aggregate_failures do
+      expect(workflow.dig('inputs', 'dry-run', 'default')).to eq('false')
+      check = steps.first
+      expect(check).to include('name' => 'Check Dry Run Input', 'env' => { 'INPUT_DRY_RUN' => '${{ inputs.dry-run }}' })
+      statuses = ['true', 'false', 'yes', ''].map { |value| Open3.capture3({ 'INPUT_DRY_RUN' => value }, 'sh', '-e', '-c', check.fetch('run')).last.success? }
+      expect(statuses).to eq([true, true, false, false])
+    end
+
+    it 'keeps attestations off by default and checks the input value', :aggregate_failures do
+      expect(workflow.dig('inputs', 'attestations', 'default')).to eq('')
+      expect(steps.find { |step| step['id'] == 'configure_release_inputs' }.dig('env', 'INPUT_ATTESTATIONS')).to eq('${{ inputs.attestations }}')
+    end
+
+    it 'checks out the commit CI tested for a channel named by the version', :aggregate_failures do
+      expect(workflow.fetch('inputs').keys).not_to include('prerelease-channel')
+      expect(steps.find { |step| step['id'] == 'checkout' }.dig('with', 'ref')).to eq("${{ inputs.version >= 'a' && github.event.workflow_run.head_sha || '' }}")
+      expect(steps[1]).to include('name' => 'Check Channel Source')
+      expect(steps[1].fetch('if')).to include("github.event.workflow_run.event != 'push' || github.event.workflow_run.head_repository.full_name != github.repository")
+      expect(steps[2]['id']).to eq('checkout')
+    end
 
     it 'passes the configured timezone to input configuration' do
       expect(steps.find { |step| step['id'] == 'configure_release_inputs' }.dig('env', 'TZ')).to eq('${{ inputs.timezone }}')
@@ -191,6 +330,13 @@ RSpec.describe 'Release interface contracts' do
     expect(references).not_to be_empty
     references.reject { |_path, line| line.match?(%r{uses: \./}) }.each do |path, line|
       expect(line).to match(%r{\A-?\s*uses: [\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d+(\.\d+)*\z}), "#{path}: #{line}"
+    end
+  end
+
+  it 'cancels superseded pull request checks without grouping other runs', :aggregate_failures do
+    %w[test lint package release-integration danger].each do |name|
+      expect(YAML.load_file(".github/workflows/#{name}.yml").fetch('concurrency'))
+        .to eq({ 'group' => '${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}', 'cancel-in-progress' => true }), name
     end
   end
 

@@ -24,6 +24,20 @@ RSpec.describe RubyGemRelease::RSpec do
     ENV.replace(original)
   end
 
+  it 'hosts release assets next to the gem, accepting identical copies and rejecting different ones', :aggregate_failures do
+    Dir.mktmpdir do |directory|
+      release = RubyGemRelease::Release.new(version: '1.2.3', gemspec_version: '1.2.3', date: Date.new(2026, 12, 18))
+      gem, asset = %w[example.gem tool.tar.gz].map { |name| File.join(directory, name).tap { |path| File.write(path, name) } }
+      package = Struct.new(:path) { def artifact(_release) = path }.new(gem)
+      assets = Struct.new(:paths) { def artifacts(_release) = paths }.new([asset])
+      hosting = RubyGemRelease::RSpec::SimulatedReleaseHost.new(directory: directory)
+      2.times { hosting.publish!(release, package: package, assets: assets) }
+      expect(File.read(File.join(directory, 'hosting', 'assets', 'tool.tar.gz'))).to eq('tool.tar.gz')
+      File.write(asset, 'changed')
+      expect { hosting.publish!(release, package: package, assets: assets) }.to raise_error('Hosted asset differs: tool.tar.gz')
+    end
+  end
+
   it 'keeps fixture files inside the checkout and reports failed Git commands' do
     with_release_project do |project|
       expect { project.write('../escape', 'no') }.to raise_error(ArgumentError, /inside the checkout/)
@@ -53,9 +67,9 @@ RSpec.describe RubyGemRelease::RSpec do
       project.write("#{source}.rb", <<~RUBY)
         module FixtureBuilders
           module Release
-            def self.workflow(provider:, destination:, hosting:)
-              raise 'Destination is not local' unless destination.is_a?(RubyGemRelease::RSpec::Destination)
-              raise 'Hosting is not local' unless hosting.is_a?(RubyGemRelease::RSpec::Hosting)
+            def self.workflow(provider:, publisher:, host:)
+              raise 'Publisher is not local' unless publisher.is_a?(RubyGemRelease::RSpec::SimulatedRegistry)
+              raise 'Release host is not local' unless host.is_a?(RubyGemRelease::RSpec::SimulatedReleaseHost)
 
               @provider = provider
               self
@@ -284,7 +298,7 @@ RSpec.describe RubyGemRelease::RSpec do
     end
   end
 
-  [RubyGemRelease::RSpec::Destination, RubyGemRelease::RSpec::Hosting].each do |adapter|
+  [RubyGemRelease::RSpec::SimulatedRegistry, RubyGemRelease::RSpec::SimulatedReleaseHost].each do |adapter|
     context "with #{adapter}" do
       let(:release) { RubyGemRelease::Release.new(version: '0.1.0', gemspec_version: '0.1.0', date: Date.new(2026, 11, 11)) }
 

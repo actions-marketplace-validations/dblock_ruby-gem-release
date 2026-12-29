@@ -1,6 +1,52 @@
 # Changelog
 
-## 0.10.0 (Next)
+## 0.13.0 (Next)
+
+- [#140](https://github.com/dblock/ruby-gem-release/pull/140): Attest container images by their index digest with `attestations: build-provenance`, before anything is published. Publication fails if a requested attestation was not made - [@dblock](https://github.com/dblock).
+- [#141](https://github.com/dblock/ruby-gem-release/pull/141): Attach the SBOM that the build writes to the GitHub Release with `sbom`, and sign it with `attestations: sbom` - [@dblock](https://github.com/dblock).
+- [#143](https://github.com/dblock/ruby-gem-release/pull/143): Generate the SBOM of a gem with `{ "sbom": { "generate": "cyclonedx" } }` in `rgr.json`, using `bundler-sbom` - [@dblock](https://github.com/dblock).
+- [#144](https://github.com/dblock/ruby-gem-release/pull/144): List the features in the README, with links to the documentation of each, including the SBOM - [@dblock](https://github.com/dblock).
+- [#146](https://github.com/dblock/ruby-gem-release/pull/146): Run release specs faster by starting `bundle exec rake` once for each project instead of once for each task. Call `close` if you create a `ReleaseTestProject` without `with_release_project` - [@dblock](https://github.com/dblock).
+- Your contribution here.
+
+## 0.12.0 (2026/12/22)
+
+- [#119](https://github.com/dblock/ruby-gem-release/pull/119): Publish `docker save` release assets to container registries with `containers:` and `RubyGemRelease::ContainerTarget`, without Docker in the release job. The GitHub token logs in only to `ghcr.io`, and other registries need `auth: :variables` - [@dblock](https://github.com/dblock).
+- [#120](https://github.com/dblock/ruby-gem-release/pull/120): Give the README the same layout as the other Releases as Code libraries and link to them, and point agents to the conventions they share - [@dblock](https://github.com/dblock).
+- [#121](https://github.com/dblock/ruby-gem-release/pull/121): Move floating Git tags, such as `v1` and `v1.2`, to each stable release with `floating_tags:` - [@dblock](https://github.com/dblock).
+- [#122](https://github.com/dblock/ruby-gem-release/pull/122): Add `release:trust:add` and `release:trust:list` to set up RubyGems trusted publishers - [@dblock](https://github.com/dblock).
+- [#123](https://github.com/dblock/ruby-gem-release/pull/123): Turn off the next development version with `next_version: nil` in `Workflow::RubyGem` - [@dblock](https://github.com/dblock).
+- [#124](https://github.com/dblock/ruby-gem-release/pull/124): Release only to GitHub with `destinations: [:github]`. `destinations:` takes `:github` and `:rubygems`, on stable releases and prerelease channels - [@dblock](https://github.com/dblock).
+- [#125](https://github.com/dblock/ruby-gem-release/pull/125): Build and test the release in a dry run, without pushing or publishing it, and add a `dry-run` input to the action. Custom `prepare-artifacts-command`, `validate-command`, `prepare-command`, and `test-command` commands now run in dry runs - [@dblock](https://github.com/dblock).
+- [#126](https://github.com/dblock/ruby-gem-release/pull/126): Keep release settings in an optional `rgr.json`, loaded with `RubyGemRelease::Configuration` - [@dblock](https://github.com/dblock).
+- [#128](https://github.com/dblock/ruby-gem-release/pull/128): Simplify the documentation, merge the small reference pages, and link to the Releases as Code design for shared behavior - [@dblock](https://github.com/dblock).
+- [#129](https://github.com/dblock/ruby-gem-release/pull/129): Rename inputs, keywords, classes, hook stages, and asset command variables to the names that the Releases as Code libraries share. This breaks existing callers. See [Upgrading](UPGRADING.md#upgrading-to-0120) - [@dblock](https://github.com/dblock).
+- [#130](https://github.com/dblock/ruby-gem-release/pull/130): Name the Actions step IDs, the `release:workflow:preserve` task, `preserve!`, `next!`, and `floating_tags!` after the shared hook steps. This breaks existing callers. See [Upgrading](UPGRADING.md#tasks-and-methods) - [@dblock](https://github.com/dblock).
+- [#131](https://github.com/dblock/ruby-gem-release/pull/131): Push a channel tag before publishing the gem, keep draft prereleases with `keep:`, require a version higher than the branch's releases, use `Release X.Y.Z.` notes with `changelog: nil`, and always set `SOURCE_DATE_EPOCH` to the source commit time - [@dblock](https://github.com/dblock).
+- [#133](https://github.com/dblock/ruby-gem-release/pull/133): Run validation after the version and changelog edits, restore the edited files when a release fails before its commit, and compare channel builds with stable releases only - [@dblock](https://github.com/dblock).
+- [#135](https://github.com/dblock/ruby-gem-release/pull/135): Build a channel after CI from a listed maintenance branch, using the branch that the `workflow_run` tested instead of the default branch - [@dblock](https://github.com/dblock).
+- [#136](https://github.com/dblock/ruby-gem-release/pull/136): Cancel superseded pull request checks in CI - [@dblock](https://github.com/dblock).
+- [#138](https://github.com/dblock/ruby-gem-release/pull/138): Retry GitHub Release creation while GitHub does not see the pushed tag, and let a rerun from the source commit pass the push access check once the release commit is pushed - [@dblock](https://github.com/dblock).
+- [#139](https://github.com/dblock/ruby-gem-release/pull/139): Retry reading the uploaded recovery artifact while GitHub does not show it yet, instead of failing the release - [@dblock](https://github.com/dblock).
+
+## 0.11.0 (2026/12/19)
+
+- [#104](https://github.com/dblock/ruby-gem-release/pull/104): Add `Changelog::GitHubReleaseNotes`, which publishes GitHub's generated notes from merged pull requests instead of a changelog file, generated once during preparation and reused by every later step of the release - [@dblock](https://github.com/dblock).
+- [#105](https://github.com/dblock/ruby-gem-release/pull/105): Attach project-built files and a SHA-256 inventory to the GitHub Release with `assets:` and `RubyGemRelease::Assets` - [@dblock](https://github.com/dblock).
+- [#106](https://github.com/dblock/ruby-gem-release/pull/106): Download artifacts of the current run, release assets, and pinned HTTPS files before the build with `download:` and the `RubyGemRelease::Download::Artifact`, `Download::ReleaseAsset`, and `Download::URL` entries - [@dblock](https://github.com/dblock).
+- [#108](https://github.com/dblock/ruby-gem-release/pull/108): Add `runs-on`, `container`, and `system-setup` inputs to the reusable workflow to release on a pinned runner or in a container - [@dblock](https://github.com/dblock).
+- [#109](https://github.com/dblock/ruby-gem-release/pull/109): Download the recovery artifact again through the GitHub REST API and verify its run, attempt, digest, and bytes before publication; callers need `actions: read` - [@dblock](https://github.com/dblock).
+- [#110](https://github.com/dblock/ruby-gem-release/pull/110): Check last that RubyGems shows the published gem, with `verification_attempts:` and `verification_delay:` on `Destination::RubyGems`, and warn instead of failing when it is still not visible - [@dblock](https://github.com/dblock).
+- [#111](https://github.com/dblock/ruby-gem-release/pull/111): Keep generated release notes in the message of an annotated release tag, so reruns reuse them instead of generating them again - [@dblock](https://github.com/dblock).
+- [#112](https://github.com/dblock/ruby-gem-release/pull/112): Add `version_references:` and `release_references:` to the workflows, which update version references in other files when releasing and bumping, and fail when a pattern matches nothing - [@dblock](https://github.com/dblock).
+- [#113](https://github.com/dblock/ruby-gem-release/pull/113): Attest build provenance for the gems, release assets, and inventory before publication with `attestations: build-provenance`, which needs `attestations: write` - [@dblock](https://github.com/dblock).
+- [#114](https://github.com/dblock/ruby-gem-release/pull/114): Release RubyGems prereleases such as `1.2.0.rc1` with the standard and reviewed workflows, marked as GitHub prereleases - [@dblock](https://github.com/dblock).
+- [#115](https://github.com/dblock/ruby-gem-release/pull/115): Release a prerelease from each passing build to a channel, such as `next`, declared with `channels:` and selected by the `version` input - [@dblock](https://github.com/dblock).
+- [#116](https://github.com/dblock/ruby-gem-release/pull/116): Keep only the newest GitHub Releases of a prerelease channel with `Channel.new(keep:)` - [@dblock](https://github.com/dblock).
+- [#117](https://github.com/dblock/ruby-gem-release/pull/117): Record in AGENTS.md that public parameters take values, not true/false switches - [@dblock](https://github.com/dblock).
+- [#118](https://github.com/dblock/ruby-gem-release/pull/118): **Breaking:** Replace `bump:` with `next_version:` on `Workflow::SemanticRubyGem` and `expand_references:` with `references:` on `Changelog::Notes`. See [UPGRADING.md](UPGRADING.md) - [@dblock](https://github.com/dblock).
+
+## 0.10.0 (2026/12/16)
 
 - [#90](https://github.com/dblock/ruby-gem-release/pull/90): Publish the released changelog section as GitHub Release notes in the standard workflow instead of generated notes, read before any publication - [@dblock](https://github.com/dblock).
 - [#91](https://github.com/dblock/ruby-gem-release/pull/91): Accept an Intridea Next section with release notes but no contribution placeholder, rejecting a placeholder marked differently from the configured one - [@dblock](https://github.com/dblock).
@@ -9,7 +55,7 @@
 - [#95](https://github.com/dblock/ruby-gem-release/pull/95): Rewrite the documentation in plain language, consolidating repeated rules so each lives in one place - [@dblock](https://github.com/dblock).
 - [#97](https://github.com/dblock/ruby-gem-release/pull/97): Name the `.gitignore` lines to add when Ruby setup output such as `vendor/bundle` fails the clean-checkout check, including in dry runs, and document them - [@dblock](https://github.com/dblock).
 - [#98](https://github.com/dblock/ruby-gem-release/pull/98): Document installing release tasks from a separate release Gemfile with `Gem.loaded_specs` instead of `rescue LoadError` - [@dblock](https://github.com/dblock).
-- Your contribution here.
+- [#103](https://github.com/dblock/ruby-gem-release/pull/103): Release patches from maintenance branches with the standard workflow by listing them in `branches:` on `Workflow::RubyGem`; the release commit, tag, and next version stay on that branch, and its GitHub Release is not marked latest - [@dblock](https://github.com/dblock).
 
 ## 0.9.0 (2026/11/20)
 

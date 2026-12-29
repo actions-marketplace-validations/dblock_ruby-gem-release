@@ -1,64 +1,75 @@
 # GitHub Actions Release Workflow
 
-Reference for the reusable workflow [`.github/workflows/release.yml`](../../.github/workflows/release.yml). For setup, including required [Trusted Publishing](../../README.md#3-enable-trusted-publishing), see [Usage](../../README.md#usage). For customization, see [Detailed Usage](../usage.md#configuration); for branch permissions, see [RELEASING.md](../../RELEASING.md#one-time-setup).
+Reference for the reusable workflow [`.github/workflows/release.yml`](../../.github/workflows/release.yml). For setup, see [Usage](../../README.md#usage). To control the runner, environment, permissions, and concurrency yourself, use the [Composite Action](action.md).
 
-To control the runner, environment, permissions, and concurrency yourself, use the [Composite Action](action.md). Both run the same Ruby release tasks.
-
-This workflow pins every action it uses to a commit SHA. RubyGems Trusted Publishing accepts any ref of this repository, so pin your `uses:` line to a release tag's commit, with the tag in a comment, such as `dblock/ruby-gem-release/.github/workflows/release.yml@<commit> # v0.8.0`. That locks both this workflow and the actions it runs with release credentials.
+To pin by commit, use a release tag's commit with the tag in a comment, such as `dblock/ruby-gem-release/.github/workflows/release.yml@<commit> # vX.Y.Z`. That locks both this workflow and the actions it runs with release credentials. RubyGems Trusted Publishing accepts any ref of this repository.
 
 ## Inputs
 
 Set these under `with:`. Only `ruby-version` is required.
 
-| Input               | Type    | Default                                        | Behavior                                                                                                                                  |
-| ---                 | ---     | ---                                            | ---                                                                                                                                       |
-| `ruby-version`      | String  | Required                                       | Ruby version used to validate and build.                                                                                                  |
-| `version`           | String  | Empty                                          | Release version, as `MAJOR.MINOR.PATCH` without leading zeros. Overrides the checked-in version. See [Release Version](#release-version). |
-| `gemspec`           | String  | Empty                                          | Gemspec path. Defaults to the only gemspec in the root; fails if there are none or several.                                               |
-| `gemfile`           | String  | `Gemfile`                                      | Gemfile for Bundler and every release step. See [Release Gemfile](#release-gemfile).                                                      |
-| `rubygems-owner`    | String  | Empty                                          | Your numeric RubyGems account ID. Required only for a gem's first release.                                                                |
-| `timezone`          | String  | `UTC`                                          | Timezone for the release date and Git timestamps. See [Timezone](#timezone).                                                              |
-| `prepare-artifacts` | String  | Empty                                          | Trusted command that prepares explicitly chosen input archives after setup, before capture.                                               |
-| `artifacts`         | String  | Empty                                          | Extra paths to preserve before publication, one per line, in addition to the defaults.                                                    |
-| `validate`          | String  | `bundle exec rake release:validate`            | Checks that a release can start, before any edits. Must exit nonzero on failure.                                                          |
-| `prepare`           | String  | `bundle exec rake release:prepare`             | Updates release files before tests.                                                                                                       |
-| `test`              | String  | `bundle exec rake`                             | Tests the prepared release before publication.                                                                                            |
-| `publish`           | String  | `bundle exec rake release:publish`             | Commits, builds, tags, publishes to RubyGems, pushes, and creates a GitHub Release.                                                       |
-| `bump`              | String  | `bundle exec rake release:bump`                | Prepares, commits, and pushes the next development version.                                                                               |
-| `success`           | String  | `bundle exec rake release:success`             | Runs after publication and the version bump succeed.                                                                                      |
-| `failure`           | String  | `bundle exec rake release:failure`             | Runs after a failure, once Ruby is set up.                                                                                                |
-| `git-user-name`     | String  | `github-actions[bot]`                          | Author name for release and version bump commits.                                                                                         |
-| `git-user-email`    | String  | `github-actions[bot]@users.noreply.github.com` | Author email for release and version bump commits.                                                                                        |
-| `dry-run`           | Boolean | `false`                                        | Only checks prerequisites. Edits, pushes, and publishes nothing. See [Dry Run](#dry-run).                                                 |
+| Input                       | Type    | Default                                                 | Behavior                                                                                                                                                                                                                                                          |
+| ---                         | ---     | ---                                                     | ---                                                                                                                                                                                                                                                               |
+| `ruby-version`              | String  | Required                                                | Ruby version used to validate and build.                                                                                                                                                                                                                          |
+| `version`                   | String  | Empty                                                   | Release version, as `MAJOR.MINOR.PATCH` or a prerelease such as `1.2.0.beta1`, no leading zeros. A declared [prerelease channel](../workflow/ruby_gem.md#prerelease-channels), such as `next`, releases a channel build. See [Release Version](#release-version). |
+| `gemspec`                   | String  | Empty                                                   | Gemspec path. Defaults to the only gemspec in the root; fails if there are none or several.                                                                                                                                                                       |
+| `gemfile`                   | String  | `Gemfile`                                               | Gemfile for Bundler and every release step. See [Release Gemfile](#release-gemfile).                                                                                                                                                                              |
+| `rubygems-owner`            | String  | Empty                                                   | Your numeric RubyGems account ID. Required only for a gem's first release.                                                                                                                                                                                        |
+| `timezone`                  | String  | `UTC`                                                   | Timezone for the release date and Git timestamps. See [Timezone](#timezone).                                                                                                                                                                                      |
+| `runs-on`                   | String  | `ubuntu-latest`                                         | GitHub-hosted runner label for the job. See [Runner and Container](#runner-and-container).                                                                                                                                                                        |
+| `container`                 | String  | Empty                                                   | Container image for the job, such as one pinned by digest. Empty runs on the runner itself.                                                                                                                                                                       |
+| `system-setup-command`      | String  | Empty                                                   | Trusted `sh` command that installs system packages first, before checkout, without the token or `ACTIONS_*` variables.                                                                                                                                            |
+| `prepare-artifacts-command` | String  | Empty                                                   | Trusted command that prepares explicitly chosen input archives after setup, before capture.                                                                                                                                                                       |
+| `artifacts`                 | String  | Empty                                                   | Extra paths to preserve before publication, one per line, in addition to the defaults.                                                                                                                                                                            |
+| `validate-command`          | String  | `bundle exec rake release:validate`                     | Checks the prepared release files, before tests and the release commit. Must exit nonzero on failure.                                                                                                                                                             |
+| `prepare-command`           | String  | `bundle exec rake release:prepare`                      | Updates release files before tests.                                                                                                                                                                                                                               |
+| `test-command`              | String  | `bundle exec rake`                                      | Tests the prepared release before publication.                                                                                                                                                                                                                    |
+| `publish-command`           | String  | `bundle exec rake release:publish`                      | Commits, builds, tags, publishes to RubyGems, pushes, and creates a GitHub Release.                                                                                                                                                                               |
+| `bump-command`              | String  | `bundle exec rake release:bump`                         | Prepares, commits, and pushes the next development version.                                                                                                                                                                                                       |
+| `success-command`           | String  | `bundle exec rake release:success`                      | Runs after publication and the version bump succeed.                                                                                                                                                                                                              |
+| `failure-command`           | String  | `bundle exec rake release:failure`                      | Runs after a failure, once Ruby is set up.                                                                                                                                                                                                                        |
+| `git-user-name`             | String  | `github-actions[bot]`                                   | Author name for release and version bump commits.                                                                                                                                                                                                                 |
+| `git-user-email`            | String  | `41898282+github-actions[bot]@users.noreply.github.com` | Author email for release and version bump commits.                                                                                                                                                                                                                |
+| `attestations`              | String  | Empty                                                   | Space- or comma-separated attestation kinds to make before publication. The kinds are `build-provenance` and `sbom`. See [Build Provenance](#build-provenance) and [SBOM Attestation](#sbom-attestation).                                                         |
+| `dry-run`                   | Boolean | `false`                                                 | Checks, tests, and builds the release. Pushes and publishes nothing. See [Dry Run](#dry-run).                                                                                                                                                                     |
 
-"Capture" is the first release step. It records the checkout, gemspec, version, and date for later steps. The author name and email must be nonempty single lines; they affect commit authorship only, not authentication.
+The author name and email must be nonempty single lines. They affect commit authorship only.
 
 ### Release Prerequisites
 
-Every release first runs `bundle exec rake release:workflow:preflight`, so missing permissions fail before any edit, push, or publication. It checks:
+Every release runs `bundle exec rake release:workflow:preflight` after capture, so missing permissions fail before any edit, push, or publication. See [Preflight](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#preflight). It checks:
 
-- **Trusted Publishing:** it exchanges the job's OIDC token at RubyGems exactly as publication does, with `rubygems-owner` when set. Success means the caller granted `id-token: write` and a trusted publisher matches the repository, workflow, and environment. The job prints the token claims and credential scopes, or the claims RubyGems rejected. The credential is masked, expires in 15 minutes, and is never used.
-- **Push access:** `git push --dry-run` to the default branch fails without `contents: write`. It sends nothing.
-- **Repository rules:** it reads the [rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) for the default branch and the `vVERSION` tag. Branch rules that require pull requests, status checks, signed commits, deployments, or a merge queue, or that restrict updates, fail the check. So do tag rules that restrict creation or require signatures. Rules the token can bypass are fine.
+- **Trusted Publishing:** it gets a RubyGems credential as publication does, with `rubygems-owner` when set. Success means the caller granted `id-token: write` and a trusted publisher matches the repository, workflow, and environment. The job prints the token claims and credential scopes, or the claims RubyGems rejected. The credential is masked, expires in 15 minutes, and is never used. A [GitHub-only release](../workflow/ruby_gem.md#github-only-releases) skips this check.
+- **Push access:** `git push --dry-run` to the release branch fails without `contents: write`. On a rerun from the source commit of a tagged release on the branch, the dry run pushes the branch's own head instead.
+- **Repository rules:** it reads the [rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) for the release branch and the `vVERSION` tag. Branch rules that require pull requests, status checks, signed commits, deployments, or a merge queue, or that restrict updates, fail the check. So do tag rules that restrict creation or require signatures. Rules the token can bypass are fine. Classic branch protection needs admin access to read, so it only warns.
+- **Container registries:** with [`containers:`](../containers.md), it logs in to each registry and lists its tags.
 
-The check cannot confirm the publisher belongs to this gem, or that RubyGems will accept the package, because RubyGems doesn't expose that. Classic branch protection needs admin access to read, so it only produces a warning.
+It cannot confirm that the publisher belongs to this gem, or that RubyGems will accept the package.
+
+The release branch is the default branch, or the [listed branch](../workflow/ruby_gem.md#branches) the run was dispatched from. A channel build after CI uses the branch that CI ran on.
 
 ### Dry Run
 
-Set `dry-run: true` to run only the [prerequisite checks](#release-prerequisites). A separate `preflight` job replaces the `release` job, in the same `release` environment, so required reviewers still approve it. It never edits, commits, tags, pushes, builds, or publishes. It also checks that the checkout is clean after Ruby setup, so a dry run catches setup output such as `vendor/bundle` that `.gitignore` is missing. To dispatch dry runs, add a boolean input:
+Set `dry-run: true` to rehearse a release in the same job and `release` environment. It checks the [prerequisites](#release-prerequisites), validates, prepares, tests, builds the gem and any release assets, checks the [SBOM](../assets.md#sbom), and uploads them as a `dry-run-release-gem-*` workflow artifact. It publishes nothing. See [Dry Run](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#dry-run).
+
+The `prepare-artifacts-command`, `validate-command`, `prepare-command`, and `test-command` commands run in a dry run. So do the [lifecycle hooks](../workflow/hooks.md) through `preserve` and the assets package command. None of them may push or publish.
+
+A dry run signs nothing and does not list what would be attested. It does not check the limit of 1024 files and images, or that attested file names are distinct and have no whitespace, and it does not print the image digests.
+
+A dry run needs what a release needs up to publication. It fails when there is nothing to release, and a reviewed release needs its signed tag. It also catches setup output, such as `vendor/bundle`, that `.gitignore` is missing. To dispatch dry runs, add a boolean input:
 
 ```yaml
 on:
   workflow_dispatch:
     inputs:
       dry-run:
-        description: Check release prerequisites without releasing.
+        description: Build and check the release without publishing it.
         type: boolean
         default: false
 
 jobs:
   release:
-    uses: dblock/ruby-gem-release/.github/workflows/release.yml@v0.9.0
+    uses: dblock/ruby-gem-release/.github/workflows/release.yml@v0.12.0
     with:
       ruby-version: '3.3'
       dry-run: ${{ inputs.dry-run }}
@@ -68,17 +79,17 @@ Then run `gh workflow run release.yml -f dry-run=true`.
 
 ### Release Validation
 
-Validation runs after capture, before any edits. It fails if the changelog is malformed, or has no pending notes and no heading for this version. An existing heading lets you rerun a release. Without a changelog, validation passes. Custom changelog classes implement `pending?` and `released?(version)`, or you supply a `validate:` callback.
+Validation runs after the version and changelog are updated, so it checks the edited files. It must not change them. It fails if the changelog is malformed, or has no pending notes and no heading for this version. An existing heading lets you rerun a release. Without a changelog, validation passes. Custom changelog classes implement `pending?` and `released?(version)`, or you supply a `validate:` callback.
 
-A custom `validate` command fails by exiting nonzero. A Ruby callback fails by raising or returning `false`. A failure skips all later steps and runs `failure` if Ruby is set up.
+A custom `validate-command` fails by exiting nonzero. A Ruby callback fails by raising or returning `false`. A failure skips all later steps and runs `failure-command` if Ruby is set up.
 
 ### Release Version
 
-Set `version: '1.2.3'` to release that version instead of the checked-in one; empty keeps the checked-in version. The standard workflow writes it with the version object's `set!` before updating the changelog. The release commit includes both changes, and the next development version is bumped from it. Callbacks still see the original gemspec version and the captured date.
+Set `version: '1.2.3'` to release that version instead of the checked-in one. A RubyGems prerelease such as `1.2.0.rc1` releases a [prerelease](../workflow/ruby_gem.md#prereleases). The standard workflow writes the version with the version object's `set!` before updating the changelog, and the next development version is bumped from it. Callbacks still see the original gemspec version.
 
-To pick the version at dispatch time, add a string `version` input to `workflow_dispatch` and pass `version: ${{ inputs.version }}`. Then use the GitHub form or `gh workflow run release.yml -f version=1.2.3`.
+To pick the version at dispatch time, add a string `version` input to `workflow_dispatch` and pass `version: ${{ inputs.version }}`, as in [Usage](../../README.md#2-add-the-release-workflow).
 
-Custom `prepare` commands and callbacks must apply the selected version; a mismatched prepared gemspec fails before publication. Custom version objects implement `read`, `set!`, and `increment!`. See [UPGRADING.md](../../UPGRADING.md) for migrations.
+A custom `prepare-command` or callback must apply the selected version; a mismatched prepared gemspec fails before publication. Custom version objects implement `read`, `set!`, and `increment!`.
 
 ### Release Gemfile
 
@@ -89,10 +100,10 @@ To keep `ruby-gem-release` out of your normal bundle, put it in a separate Gemfi
 eval_gemfile '../Gemfile'
 
 gem 'commonmarker', '~> 2.10', require: false
-gem 'ruby-gem-release', '0.9.0', require: false
+gem 'ruby-gem-release', '0.11.0', require: false # the release of your pinned workflow
 ```
 
-The workflow sets `BUNDLE_GEMFILE` for the whole job, so every step and default command, including the full `test` suite, uses this bundle. Commit or ignore the lockfile Bundler writes next to it; an untracked lockfile fails the clean-checkout check. In your Rakefile, install the release tasks only when the gem is in the active bundle, so the main bundle works without it:
+The workflow sets `BUNDLE_GEMFILE` for the whole job, so every step, including `test`, uses this bundle. Keep the gem and the pinned workflow on the same release. Commit or ignore the lockfile Bundler writes next to it; an untracked lockfile fails the clean-checkout check. In your Rakefile, install the release tasks only when the gem is in the active bundle, so the main bundle works without it:
 
 ```ruby
 if Gem.loaded_specs.key?('ruby-gem-release')
@@ -110,80 +121,114 @@ Prefer this to `rescue LoadError`, which also hides a real load failure in the g
 
 ### Timezone
 
-Set `timezone: America/New_York` to use Eastern Time, including daylight saving. The default is UTC.
+Set `timezone: America/New_York` to use Eastern Time, including daylight saving. The default is UTC. It sets the release date, recorded once as `RELEASE_DATE`, and the timezone of Git commit times. GitHub and RubyGems timestamps are not affected.
 
-The workflow sets `TZ` and records the date once as `RELEASE_DATE`, so it doesn't change if the release runs past midnight. Git commit times are shown in this timezone. GitHub and RubyGems timestamps are not affected.
-
-Use a name from `/usr/share/zoneinfo`, not a fixed offset. Unknown names, empty values, fixed offsets, and paths fail before anything is prepared.
+Use a name from `/usr/share/zoneinfo`. Unknown names, empty values, fixed offsets, and paths fail before anything is prepared.
 
 ### Success and Failure Callbacks
 
-`success` runs after publication and the version bump succeed. `failure` runs after a failed step, once Ruby is set up. Its callback gets a `RubyGemRelease::ReleaseFailure` with the failed phase, the Ruby exception if there is one (failures reported only by GitHub Actions have none), and the execution context, whose release may be missing. Both do nothing unless you register callbacks. `failure` can't run if the job fails before Ruby setup or is blocked by environment protection.
+Both do nothing unless you register callbacks. `success` runs after publication and the version bump succeed. `failure` runs after a failed step, once Ruby is set up. Its callback gets a `RubyGemRelease::ReleaseFailure` with the failed phase, the Ruby exception if there is one (failures reported only by GitHub Actions have none), and the execution context, whose release may be missing. `failure` can't run if the job fails before Ruby setup or is blocked by environment protection.
+
+### Runner and Container
+
+By default the release job runs on `ubuntu-latest`. To release on the same environment as your CI, pin the runner label with `runs-on`, such as `ubuntu-24.04` or a larger runner, and run the job in a container image with `container`. The label must name a GitHub-hosted runner: the job fails on a self-hosted runner before checkout. Pin the image by digest. An empty `container` runs the job on the runner itself.
+
+A minimal image may lack what the release needs. Checkout needs Git 2.18 or later; otherwise it downloads the files without Git history and the release fails. [`ruby/setup-ruby`](https://github.com/ruby/setup-ruby) installs prebuilt Rubies, so the image must be close to the runner's: the same Ubuntu release as `runs-on`, with `libssl`, `libyaml`, and `libgmp`. Release commands run with Bash, capture checks the timezone, and GitHub API calls go through `gh`, so the image also needs `bash`, `tzdata`, and `gh`. The image must use the GNU C library, because GitHub runs JavaScript actions such as checkout with its own Node runtime inside the container.
+
+Install missing packages with `system-setup-command`. `sh -eu` runs it first in the job, as the container's user, before checkout, so it cannot call a file from your repository. It gets no repository token and no `ACTIONS_*` runner variables, such as the OIDC request token. It can still change later steps, for example through `GITHUB_ENV`, so it must be trusted. A failure stops the job before any release step and runs no callbacks. See [Setup Commands](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#setup-commands). For example:
+
+```yaml
+jobs:
+  release:
+    uses: dblock/ruby-gem-release/.github/workflows/release.yml@v0.12.0
+    with:
+      ruby-version: '3.3'
+      runs-on: ubuntu-24.04
+      container: ubuntu:24.04@sha256:<digest>
+      system-setup-command: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates gh git libgmp10 libssl3t64 libyaml-0-2 tzdata
+```
+
+When an image defines no `PATH`, the job keeps the search path the container starts with. Steps run as the image's user, usually root. A [dry run](#dry-run) uses the same runner, container, and setup, so use one to check them before a release.
 
 ## Permissions and Authentication
 
-The caller needs `contents: write` to push and create the GitHub Release, and `id-token: write` for Trusted Publishing. Set up the `release` environment and trusted publisher as in [Usage](../../README.md#3-enable-trusted-publishing). You don't store a RubyGems API key.
+| Permission            | Needed for                                                                                                   |
+| ---                   | ---                                                                                                          |
+| `contents: write`     | Pushing and creating the GitHub Release.                                                                     |
+| `id-token: write`     | Trusted Publishing and attestations. A GitHub-only release without attestations does not need it.            |
+| `actions: read`       | [Verifying the recovery artifact](#recovery-artifacts) and [artifact downloads](../download.md#credentials). |
+| `attestations: write` | [Build provenance](#build-provenance) and [SBOM attestations](#sbom-attestation).                            |
+| `packages: write`     | Pushing [container images](../containers.md) to `ghcr.io`.                                                   |
 
-After setup, anyone with write access can [dispatch the workflow](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow), even in personal repositories, without admin access, RubyGems ownership, or an API key. Dispatching is not approval: with [required reviewers](../../RELEASING.md#maintainer-approved-publication), publication waits for a maintainer to approve the `release` environment. Environments can't limit who dispatches, and one without protection rules restricts nothing.
+Set up the `release` environment and trusted publisher as in [Usage](../../README.md#3-enable-trusted-publishing). You don't store a RubyGems API key.
 
-`release:publish` logs in to the registry just before publishing; there is no separate login step in YAML. For RubyGems, [`RubyGemsCredentials`](../workflow/ruby_gems_credentials.md) exchanges a GitHub OIDC token (audience `rubygems.org`) for a short-lived API key and masks both. It sends `rubygems-owner` for a new gem; leave it empty for an existing gem.
+After setup, anyone with write access can [dispatch the workflow](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow), even in personal repositories. To require approval, see [Maintainer-Approved Publication](../../RELEASING.md#maintainer-approved-publication).
 
-The key is exported as `RUBYGEMS_API_KEY`, `BUNDLE_GEM__PUSH_KEY`, and `GEM_HOST_API_KEY`; `~/.gem/credentials` is not touched. Custom publication commands must use these variables. See the [custom publication contract](../workflow/ruby_gems_credentials.md#custom-publication-commands).
+`release:publish` logs in to RubyGems just before publishing, with a short-lived key from [`RubyGemsCredentials`](../workflow/ruby_gems_credentials.md). It sends `rubygems-owner` for a new gem. The key is exported as `RUBYGEMS_API_KEY`, `BUNDLE_GEM__PUSH_KEY`, and `GEM_HOST_API_KEY`; `~/.gem/credentials` is not touched. A [custom publication command](../workflow/ruby_gems_credentials.md#custom-publication-commands) must use these variables, and a `publish-command` override that skips `release:publish` must log in itself. [Custom publishers](../publisher.md) can override the login.
 
-The base destination uses existing credentials, and custom destinations can override login without YAML changes. A `publish` override that skips `release:publish` must log in itself. See [Registry Destinations](../destination.md).
-
-The workflow sets `GH_TOKEN` during publication. Branch rules must allow fast-forward pushes; force-push and deletion restrictions can stay.
+The workflow sets `GH_TOKEN` during preparation, preservation, artifact verification, and publication, so preparation commands and hooks can read it. Branch rules must allow fast-forward pushes; force-push and deletion restrictions can stay.
 
 ## Execution
 
-The job runs on `ubuntu-latest` in the `release` environment with a full checkout. Releases share one concurrency group per repository, so a new release waits rather than canceling a running one.
+Releases share one concurrency group per repository, so a new release waits rather than canceling a running one. Runs of a [prerelease channel](../workflow/ruby_gem.md#prerelease-channels) queue apart.
 
-1. **Capture:** after Ruby setup, the checkout must be clean. Changed, staged, or untracked files fail with their paths. Ruby setup installs gems into `vendor/bundle`, writes `.bundle/config`, and creates a lockfile when none is committed; [ignore them](../../README.md#1-configure-your-gem). When they are not ignored, the error lists the `.gitignore` lines to add. Tracked dependency files are not allowed.
-2. **Validate, prepare, test:** files changed by `prepare` are staged before tests. Publication rejects any later change instead of committing it. Custom bump callbacks wrap edits in `git.stage_changes!`, as in [Detailed Usage](../usage.md#custom-callbacks).
-3. **Checkpoint:** the workflow commits, builds, and tags locally, then uploads [recovery artifacts](#recovery-artifacts). This must succeed before `publish` and `bump`.
-4. **Publish, bump, notify:** any failure stops later steps.
+1. **Capture:** records the checkout, gemspec, version, and date. The checkout must be clean: changed, staged, or untracked files fail with their paths. [Ignore what Ruby setup writes](../../README.md#1-configure-your-gem). Tracked dependency files are not allowed.
+2. **Preflight:** checks the [prerequisites](#release-prerequisites).
+3. **Prepare, validate, test:** files changed by `prepare-command` are staged, then validated and tested. Publication rejects any later change instead of committing it. A failure before the release commit [restores the edited files](#failed-releases). Custom bump callbacks wrap edits in `git.stage_changes!`, as in [Detailed Usage](../usage.md#custom-callbacks).
+4. **Preserve:** commits, builds, and tags locally, then uploads [recovery artifacts](#recovery-artifacts) and verifies them, and [attests](#build-provenance) the files when asked. This must succeed before `publish-command` and `bump-command`.
+5. **Publish, bump, notify:** any failure stops later steps.
 
-A new release must start from the latest default-branch commit. Each run uses only the current checkout and inputs; it never restores an earlier run, so commands must be safe to rerun. A rerun reuses a matching release commit and tag without rewinding later remote commits. Conflicting tags and unrelated branch changes fail.
+### Failed Releases
+
+When anything before the release commit fails, the files that `release:prepare` edited are restored. New files and other changes are left in the checkout and listed. A custom `prepare-command` that does not run `release:prepare` restores nothing.
+
+A new release must start from the latest commit of the default branch, or of a [listed branch](../workflow/ruby_gem.md#branches). Commands must be safe to rerun. A rerun reuses a matching release commit and tag without rewinding later remote commits. Conflicting tags and unrelated branch changes fail. See [Verify and Recover](../../RELEASING.md#verify-and-recover).
+
+To publish reviewed commits, stable branches, existing signed tags, or package collections, use the [reviewed workflow](../workflow/reviewed_ruby_gem.md). Its explicit inputs go in `prepare-artifacts-command` and `artifacts`, or in [`download:`](../download.md).
 
 ## Command Environment
 
-Commands run with `bash -euo pipefail`. An override replaces the whole step and must do its work; registered callbacks don't run unless your command calls them. To turn off only GitHub Releases, set `hosting: nil` (or drop `github.publish!` from custom callbacks) rather than overriding `publish`.
+Commands run with `bash -euo pipefail`. An override replaces the whole step and must do its work; registered callbacks don't run unless your command calls them. To turn off only GitHub Releases, set `host: nil` (or drop `github.publish!` from custom callbacks) rather than overriding `publish-command`.
 
-| Variable                          | Availability     | Meaning                                                                              |
-| ---                               | ---              | ---                                                                                  |
-| `INPUT_VERSION`                   | All phases       | Optional selected release version.                                                   |
-| `INPUT_GEMSPEC_PATH`              | All phases       | Optional gemspec path supplied by the caller.                                        |
-| `GEMSPEC_PATH`                    | After capture    | Selected absolute gemspec path.                                                      |
-| `GEMSPEC_VERSION`                 | After capture    | Gemspec version captured before preparation, retained across callbacks.              |
-| `SOURCE_REF`                      | Provider-neutral | Source Git ref; GitHub uses `GITHUB_REF` instead.                                    |
-| `SOURCE_COMMIT`                   | After capture    | Source commit hash captured before release preparation.                              |
-| `RELEASE_VERSION`                 | After resolution | Prepared version to publish.                                                         |
-| `RELEASE_DATE`                    | After capture    | Date captured once in the configured timezone, as `YYYY-MM-DD`.                      |
-| `RELEASE_DATA_DIR`                | After capture    | Artifacts and private task data; maps to `RUNNER_TEMP` on Actions, not the checkout. |
-| `RELEASE_STATE_FILE`              | After capture    | Private invocation-specific JSON file for callback data.                             |
-| `RELEASE_COMMAND`                 | Commands         | Configured shell command for the current phase.                                      |
-| `RELEASE_STEP_ID`                 | Commands         | Current enclosing Actions step ID.                                                   |
-| `RELEASE_STEPS_JSON`              | Commands         | JSON snapshot of previously observed Actions steps.                                  |
-| `RELEASE_FAILED_STEP_ID`          | Failure callback | Failed step or task ID, or `unknown`.                                                |
-| `RELEASE_AUTH_MODE`               | After resolution | Destination authentication strategy, or empty for existing credentials.              |
-| `DEFAULT_BRANCH`                  | All phases       | Repository default branch.                                                           |
-| `GIT_USER_NAME`, `GIT_USER_EMAIL` | All phases       | Configured checkout-local commit identity.                                           |
-| `RUBYGEMS_OWNER_ID`               | All phases       | Optional numeric RubyGems account ID for owner-bound authentication.                 |
-| `TZ`                              | All phases       | Configured timezone; defaults to `UTC`.                                              |
-| `SOURCE_DATE_EPOCH`               | After capture    | Source commit timestamp for reproducible packages, unless explicitly supplied.       |
-| `GH_TOKEN`                        | Publish          | GitHub Actions token for hosted releases.                                            |
+| Variable                          | Availability                       | Meaning                                                                                               |
+| ---                               | ---                                | ---                                                                                                   |
+| `INPUT_VERSION`                   | All phases                         | Optional selected release version, or a prerelease channel name.                                      |
+| `INPUT_GEMSPEC_PATH`              | All phases                         | Optional gemspec path supplied by the caller.                                                         |
+| `GEMSPEC_PATH`                    | After capture                      | Selected absolute gemspec path.                                                                       |
+| `GEMSPEC_VERSION`                 | After capture                      | Gemspec version captured before preparation, retained across callbacks.                               |
+| `RELEASE_CHANNEL_VERSION`         | After capture                      | Gem version of a prerelease channel run, such as `0.2.0.pre.next.14`, or empty.                       |
+| `SOURCE_REF`                      | Provider-neutral                   | Source Git ref; GitHub uses `GITHUB_REF` instead.                                                     |
+| `SOURCE_COMMIT`                   | After capture                      | Source commit hash captured before release preparation.                                               |
+| `RELEASE_VERSION`                 | After resolution                   | Prepared version to publish.                                                                          |
+| `RELEASE_DATE`                    | After capture                      | Date captured once in the configured timezone, as `YYYY-MM-DD`.                                       |
+| `RELEASE_DATA_DIR`                | After capture                      | Artifacts and private task data; maps to `RUNNER_TEMP` on Actions, not the checkout.                  |
+| `RELEASE_STATE_FILE`              | After capture                      | Private invocation-specific JSON file for callback data.                                              |
+| `RELEASE_COMMAND`                 | Commands                           | Configured shell command for the current phase.                                                       |
+| `RELEASE_STEP_ID`                 | Commands                           | Current enclosing Actions step ID.                                                                    |
+| `RELEASE_STEPS_JSON`              | Commands                           | JSON snapshot of previously observed Actions steps.                                                   |
+| `RELEASE_FAILED_STEP_ID`          | Failure callback                   | Failed step or task ID, or `unknown`.                                                                 |
+| `RELEASE_AUTH_MODE`               | After resolution                   | Publisher authentication strategy, or empty for existing credentials.                                 |
+| `DEFAULT_BRANCH`                  | All phases                         | Repository default branch.                                                                            |
+| `GIT_USER_NAME`, `GIT_USER_EMAIL` | All phases                         | Configured checkout-local commit identity.                                                            |
+| `RUBYGEMS_OWNER_ID`               | All phases                         | Optional numeric RubyGems account ID for owner-bound authentication.                                  |
+| `TZ`                              | All phases                         | Configured timezone; defaults to `UTC`.                                                               |
+| `SOURCE_DATE_EPOCH`               | After capture                      | Source commit timestamp for reproducible packages. `prepare-artifacts-command` gets it too.           |
+| `GH_TOKEN`                        | Prepare, preserve, verify, publish | GitHub Actions token for generated notes, downloads, artifact verification, and hosted releases.      |
+| `RELEASE_ATTESTATIONS`            | Publish                            | Attestation kinds this attempt made for the release files, such as `build-provenance sbom`, or blank. |
+| `RELEASE_ATTESTATION_URL`         | Publish                            | URL of the build provenance attestation, or empty without one.                                        |
+| `RELEASE_SBOM_ATTESTATION_URL`    | Publish                            | URL of the SBOM attestation, or empty without one.                                                    |
 
-GitHub also sets variables such as `GITHUB_REPOSITORY` and `RUNNER_TEMP`. See [Execution Context](../execution_context.md), [`Tasks`](../tasks.md), and [`Workflow::Environment`](../workflow/environment.md).
+GitHub also sets variables such as `GITHUB_REPOSITORY` and `RUNNER_TEMP`. See [Execution Context](../execution.md), [`Tasks`](../tasks.md), and [`Workflow::Environment`](../workflow/environment.md).
 
 ## Recovery Artifacts
 
-Before publishing, the workflow must upload `release.gem` (the built gem), `release.json` (its name, version, and digest), and `release.bundle` (the release commit and tag), kept 30 days as `release-gem-VERSION-RUN_ID-RUN_ATTEMPT`. They are for manual inspection; nothing restores them automatically. See [RELEASING.md](../../RELEASING.md#verify-and-recover).
+Before publishing, the workflow must upload `release.gem` (the built gem), `release.json` (its name, version, and digest), `release.bundle` (the release commit and tag), and `release-assets/` (any [release assets](../assets.md), [SBOM](../assets.md#sbom), and inventory). They are kept 30 days as `release-gem-VERSION-RUN_ID-RUN_ATTEMPT`, for manual inspection; nothing restores them.
 
-To publish reviewed commits, stable branches, existing signed tags, or package collections, use the [reviewed workflow](../workflow/reviewed_ruby_gem.md). It keeps the publication checks but makes no commits, tags, pushes, or bumps. Its explicit inputs go in `prepare-artifacts` and `artifacts`; the workflow never searches for artifacts.
+`bundle exec rake release:workflow:verify_artifact` then downloads the upload again and checks that it belongs to this run and attempt and holds the same bytes. A missing or partial upload stops the release before anything is published. GitHub may not show a new upload at once, so an artifact that is not found is read up to 6 times, 5 seconds apart. Extra `artifacts` paths are kept but not compared. It needs `actions: read`.
 
 ### Default Branch Advanced During Publication
 
-Do not merge into the default branch while a release runs. If the branch moves before tagging, the release stops before publishing. If it moves after that, the gem is published but the push fails with `Default branch advanced; start a new release`, leaving no tag, release commit, GitHub Release, or next development version.
+Do not merge into the default branch while a release runs. If the branch moves before tagging, the release stops before publishing. If it moves after that, the gem is published but the push fails with `Default branch advanced; start a new release`, leaving no tag, release commit, GitHub Release, or next development version. The same applies to a listed branch, which the message names.
 
 Rerunning won't fix this: each run makes a new release commit, and tagging needs the branch at the source commit. Recover by hand from the artifacts, replacing `1.2.3`, `example`, `RUN_ID`, and `ATTEMPT`:
 
@@ -212,7 +257,7 @@ git push origin release-1.2.3
 gh pr create --head release-1.2.3 --title 'Release 1.2.3'
 ```
 
-**Step 4.** Create the GitHub Release with the preserved archive under its gem file name, as normal releases attach it. Write the released changelog section to `NOTES.md`, or replace `--notes-file NOTES.md` with `--generate-notes`:
+**Step 4.** Create the GitHub Release with the preserved archive under its gem file name, as normal releases attach it. Add the files of `release-artifacts/release-assets/`, if there are any, to the command. Write the released changelog section to `NOTES.md`, or replace `--notes-file NOTES.md` with `--generate-notes`. With [generated release notes](../changelogs.md#github-release-notes), the imported tag keeps them: `git tag -l --format='%(contents:body)' v1.2.3 > NOTES.md` writes them.
 
 ```sh
 cp release-artifacts/release.gem example-1.2.3.gem
@@ -222,3 +267,53 @@ gh release create v1.2.3 --verify-tag --title v1.2.3 --notes-file NOTES.md examp
 **Step 5.** Start the next development iteration in a pull request that increments the version and adds the Next changelog section, as the bump would have.
 
 Do not dispatch the same version again. RubyGems only accepts the identical archive, and a rebuilt release commit would not match the pushed tag.
+
+## Build Provenance
+
+Set `attestations: build-provenance` to attest [build provenance](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) for every file the release publishes: each gem archive, including every member of a [package collection](../packages.md), any [release assets](../assets.md) with their inventory, any [SBOM](../assets.md#sbom), and any [container images](../containers.md). Unknown kinds fail at capture. It is empty by default. See [Attestations](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#attestations). Grant the job these permissions:
+
+```yaml
+permissions:
+  actions: read
+  attestations: write
+  contents: write
+  id-token: write
+```
+
+[`actions/attest`](https://github.com/actions/attest) signs after the recovery artifact is verified and before `publish-command`, so a failed attestation publishes nothing. GitHub lists the attestation in the job summary. Publication rebuilds the files and fails, before anything is uploaded, if a gem, an asset, or an image differs from the attested names and digests, or if `attestations` asks for a kind that this attempt did not make. One attestation holds at most 1024 files and images. A custom `publish-command` gets `RELEASE_ATTESTATIONS`, `RELEASE_ATTESTATION_URL`, and `RELEASE_SBOM_ATTESTATION_URL`. If it does not run `release:publish`, it must make these checks itself. So must a [custom publish callback](../workflow/ruby_gem.md#custom-attestation-checks). Only the `publish` of the built-in workflows makes them.
+
+A container image is attested by its index digest, under a name such as `ghcr.io/acme/widget`. The digest is computed from the retained image files, so it is known before the image is pushed. A prerelease publishes no image, so none is attested.
+
+Attestations are stored on GitHub, not in the registry. They say which workflow run signed which bytes. They do not say how another job built a file that the release only downloaded.
+
+Each attempt signs a new attestation for the files it publishes, so a rerun adds another one for the same digests. Anyone can check a downloaded gem or asset with `gh`. With the reusable workflow, this repository's `release.yml` signs, so name it as the signer:
+
+```sh
+gem fetch example -v 1.2.3
+gh attestation verify example-1.2.3.gem --repo owner/example --signer-workflow dblock/ruby-gem-release/.github/workflows/release.yml
+```
+
+Verify an image by its tag or digest. A private image needs a login to its registry first, such as `docker login ghcr.io`:
+
+```sh
+gh attestation verify oci://ghcr.io/acme/widget:1.2.3 --repo owner/example --signer-workflow dblock/ruby-gem-release/.github/workflows/release.yml
+```
+
+With the [composite action](action.md), your own workflow signs, so `--repo owner/example` is enough. Add `--signer-workflow owner/example/.github/workflows/release.yml` to require that workflow. Attestations work in public repositories on every plan; private repositories need GitHub Enterprise Cloud. [Local tests](../testing.md) cannot check signing, which needs a GitHub Actions run.
+
+## SBOM Attestation
+
+Set `attestations: build-provenance sbom` to also sign the [SBOM](../assets.md#sbom) of the `sbom` setting, for the same files and images. `sbom` alone signs only the SBOM. It needs the same permissions, and one attestation holds one SBOM. Without the setting, the release stops at capture, before anything changes.
+
+The workflow signs the retained SBOM, which is the file it attaches to the GitHub Release. If any requested kind was not made, the built-in workflows publish nothing. [Custom publication](../workflow/ruby_gem.md#custom-attestation-checks) must check that itself.
+
+A [generated SBOM](../assets.md#generated-sbom) describes the gems and their dependencies. An SBOM that your build writes describes what your build put into it. Include the operating system packages of a container image: the library cannot tell that they are missing.
+
+To verify, name the predicate type. It is `https://spdx.dev/Document/v2.3` for SPDX 2.3, with the version from `spdxVersion`, and `https://cyclonedx.org/bom` for CycloneDX:
+
+```sh
+gh attestation verify example-1.2.3.gem --repo owner/example --predicate-type https://spdx.dev/Document/v2.3 --signer-workflow dblock/ruby-gem-release/.github/workflows/release.yml
+gh attestation verify oci://ghcr.io/acme/widget:1.2.3 --repo owner/example --predicate-type https://spdx.dev/Document/v2.3 --signer-workflow dblock/ruby-gem-release/.github/workflows/release.yml
+```
+
+Without `--predicate-type`, `gh` checks build provenance only, so a release signed with `sbom` alone fails that check. Add `--format json` to print the signed SBOM.

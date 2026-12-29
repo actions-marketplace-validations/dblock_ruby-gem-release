@@ -20,6 +20,8 @@ RSpec.describe RubyGemRelease::SourceControl::Git do
   around do |example|
     original = ENV.to_h
     ENV.delete('SOURCE_COMMIT')
+    # Background maintenance and automatic garbage collection in any repository here can race the temporary directory cleanup.
+    ENV.update('GIT_CONFIG_COUNT' => '2', 'GIT_CONFIG_KEY_0' => 'maintenance.auto', 'GIT_CONFIG_VALUE_0' => 'false', 'GIT_CONFIG_KEY_1' => 'gc.auto', 'GIT_CONFIG_VALUE_1' => '0')
     command('init', '--bare', '--quiet', '-b', 'master', remote)
     command('init', '--quiet', '-b', 'master', checkout)
     Dir.chdir(checkout) { example.run }
@@ -62,6 +64,134 @@ RSpec.describe RubyGemRelease::SourceControl::Git do
     git.tag!(ctx)
   end
 
+  it 'requires a version higher than every release in the history of the checkout', :aggregate_failures do
+    command('tag', 'v1.2.0')
+    command('commit', '--quiet', '--allow-empty', '-m', 'Fix')
+    command('tag', 'v1.3.0.rc1')
+    command('tag', 'v1')
+    command('switch', '--quiet', '-c', 'newer')
+    command('commit', '--quiet', '--allow-empty', '-m', 'Next major')
+    command('tag', 'v2.0.0')
+    command('switch', '--quiet', 'master')
+
+    expect { git.check_newer_version!('1.3.0') }.not_to raise_error
+    expect { git.check_newer_version!('1.3.0.rc2') }.not_to raise_error
+    expect { git.check_newer_version!('1.3.0.rc1') }.not_to raise_error
+    expect { git.check_newer_version!('1.2.0') }.to raise_error(ArgumentError, /not higher than 1\.3\.0\.rc1/)
+    expect { git.check_newer_version!('1.2.1') }.to raise_error(ArgumentError, /not higher than 1\.3\.0\.rc1/)
+    expect { git.check_newer_version!('1.3.0.beta1') }.to raise_error(ArgumentError, /not higher than 1\.3\.0\.rc1/)
+  end
+
+  it 'compares a channel build with the stable releases on the latest commit of the branch', :aggregate_failures do
+    source = git.head
+    command('commit', '--quiet', '--allow-empty', '-m', 'Release')
+    command('tag', 'v1.3.0')
+    command('commit', '--quiet', '--allow-empty', '-m', 'Manual prerelease')
+    command('tag', 'v2.0.0.rc1')
+    command('push', '--quiet', '--tags', 'origin', 'master')
+    command('reset', '--quiet', '--hard', source)
+    command('tag', '--delete', 'v1.3.0', 'v2.0.0.rc1')
+
+    ENV['RELEASE_CHANNEL'] = 'next'
+    expect { git.check_newer_version!('1.4.0', build: '1.4.0.pre.next.1') }.not_to raise_error
+    expect { git.check_newer_version!('1.3.0', build: '1.3.0.pre.next.1') }.to raise_error(ArgumentError, /not higher than 1\.3\.0,/)
+
+    command('commit', '--quiet', '--allow-empty', '-m', 'Channel build')
+    command('tag', 'v1.3.0.pre.next.1')
+    command('reset', '--quiet', '--hard', source)
+    expect { git.check_newer_version!('1.3.0', build: '1.3.0.pre.next.1') }.not_to raise_error
+  end
+
+  context 'with release edits' do
+    before do
+      File.write('notes', 'pending')
+      command('add', 'notes')
+      command('commit', '--quiet', '-m', 'Notes')
+    end
+
+    def edit
+      File.write('version', 'release')
+      File.delete('notes')
+      File.write('added', 'new')
+    end
+
+    it 'restores the edited files after a later failure, leaving and listing new files and other changes', :aggregate_failures do
+      git.stage_release! { edit }
+      File.write('other', 'validation output')
+
+      expect { git.restore_release! }.to output(/Restored the release files.*"added".*"other"/m).to_stderr
+      expect(File.read('version')).to eq('1.2.3')
+      expect(File.read('notes')).to eq('pending')
+      expect(File.read('added')).to eq('new')
+      expect(command('status', '--porcelain').lines(chomp: true)).to contain_exactly('?? added', '?? other')
+      expect { git.restore_release! }.not_to output.to_stderr
+    end
+
+    it 'restores the edited files when preparation fails', :aggregate_failures do
+      expect do
+        git.stage_release! do
+          edit
+          raise 'broken'
+        end
+      end.to raise_error('broken').and output(/Restored the release files/).to_stderr
+      expect(File.read('version')).to eq('1.2.3')
+      expect(File.read('notes')).to eq('pending')
+      expect(File.read('added')).to eq('new')
+    end
+
+    it 'keeps the preparation error when restoring fails too' do
+      expect do
+        git.stage_release! do
+          File.write('version', 'release')
+          File.write('.git/index.lock', '')
+          raise 'broken'
+        end
+      end.to raise_error('broken').and output(/Restoring the release files failed/).to_stderr
+    end
+
+    it 'discards nothing when a later step finds changes that the release did not make', :aggregate_failures do
+      git.stage_release! { File.write('version', 'release') }
+      File.write('version', 'mine')
+      expect { git.stage_release! { nil } }.to raise_error(/commit refused/)
+      git.restore_release!
+      expect(File.read('version')).to eq('mine')
+    end
+
+    it 'discards nothing when the checkout is dirty at capture', :aggregate_failures do
+      git.stage_release! { File.write('version', 'release') }
+      File.write('version', 'mine')
+      expect { git.check_clean! }.to raise_error(/clean checkout/)
+      git.restore_release!
+      expect(File.read('version')).to eq('mine')
+    end
+
+    it 'restores nothing once the release is committed, or a later checkout is clean', :aggregate_failures do
+      git.stage_release! { File.write('version', 'release files') }
+      git.commit!(release)
+      File.write('version', 'later')
+      git.restore_release!
+      expect(File.read('version')).to eq('later')
+
+      command('checkout', '--quiet', '--', 'version')
+      git.stage_release! { File.write('version', 'release again') }
+      command('reset', '--quiet', '--hard')
+      git.check_clean!
+      File.write('version', 'mine')
+      git.restore_release!
+      expect(File.read('version')).to eq('mine')
+    end
+  end
+
+  it 'allows a rerun from the source commit of a tagged release commit' do
+    source = git.head
+    command('commit', '--quiet', '--allow-empty', '-m', 'Release')
+    command('tag', 'v1.2.0')
+    command('tag', 'v1.3.0')
+    command('reset', '--quiet', '--hard', source)
+
+    expect { git.check_newer_version!('1.2.0') }.not_to raise_error
+  end
+
   it 'reads a selected source commit committer timestamp independently of its author date and later commits' do
     ENV.update('GIT_AUTHOR_DATE' => '2000-01-01T00:00:00Z', 'GIT_COMMITTER_DATE' => '2002-03-04T05:06:07Z')
     command('commit', '--quiet', '--allow-empty', '-m', 'Source')
@@ -86,6 +216,42 @@ RSpec.describe RubyGemRelease::SourceControl::Git do
     git.push!
     expect(command('--git-dir', remote, 'rev-parse', 'master')).to eq(git.head)
     expect(command('--git-dir', remote, 'rev-parse', 'v1.2.3')).to eq(release_commit)
+  end
+
+  context 'with a branch other than the default branch' do
+    def stable
+      @stable ||= described_class.new(branch: '1-2-stable', directory: directory)
+    end
+
+    before do
+      ENV['DEFAULT_BRANCH'] = 'master'
+      command('switch', '--quiet', '-c', '1-2-stable')
+      command('push', '--quiet', '-u', 'origin', '1-2-stable')
+    end
+
+    it 'pushes the release, its tag, and the next commit to that branch only', :aggregate_failures do
+      stable.stage_changes! { File.write('version', 'release files') }
+      stable.commit!(release)
+      stable.tag!(release)
+      release_commit = stable.head
+      stable.push!(release)
+      stable.stage_changes! { File.write('version', '1.2.4') }
+      stable.commit_next!(release.with_next_version('1.2.4'))
+      stable.push!
+      expect(command('--git-dir', remote, 'rev-parse', 'v1.2.3')).to eq(release_commit)
+      expect(command('--git-dir', remote, 'rev-parse', '1-2-stable')).to eq(stable.head)
+      expect(command('--git-dir', remote, 'rev-parse', 'master')).to eq(initial)
+    end
+
+    it 'names the branch when it advanced, before tagging and when checked', :aggregate_failures do
+      command('commit', '--quiet', '--allow-empty', '-m', 'Backport')
+      command('push', '--quiet', 'origin', '1-2-stable')
+      command('reset', '--quiet', '--hard', initial)
+      expect { stable.check_current! }.to raise_error('Branch 1-2-stable advanced; start a new release')
+      stable.commit!(release)
+      expect { stable.tag!(release) }.to raise_error('Branch 1-2-stable advanced; start a new release')
+      expect { git.check_current!(expected: 'other') }.to raise_error('Default branch advanced; start a new release')
+    end
   end
 
   it 'rejects build mutations before creating a tag' do
@@ -117,6 +283,158 @@ RSpec.describe RubyGemRelease::SourceControl::Git do
     expect(Open3).not_to have_received(:capture3).with('git', 'push', any_args)
   end
 
+  context 'with a prerelease channel' do
+    def channel_release
+      release.with_version('1.2.3.pre.next.1')
+    end
+
+    before { ENV.update('INPUT_VERSION' => 'next', 'SOURCE_COMMIT' => initial) }
+
+    it 'tags in SemVer form and pushes only the tag, never the branch, even after the branch moved on', :aggregate_failures do
+      advance_remote
+      allow(Open3).to receive(:capture3).and_call_original
+      prepare_tag(channel_release)
+      released = git.head
+      git.push!(channel_release)
+      expect(Open3).to have_received(:capture3).with('git', 'push', 'origin', 'refs/tags/v1.2.3-next.1')
+      expect(Open3).not_to have_received(:capture3).with('git', 'push', any_args, including('HEAD:refs/heads/master'))
+      expect(command('--git-dir', remote, 'rev-parse', 'v1.2.3-next.1^{commit}')).to eq(released)
+      expect(command('--git-dir', remote, 'log', '--format=%s', '-1', 'master')).to eq('Concurrent')
+      expect(git.parents(released)).to eq([initial])
+      expect(git.tag_commits('v1.2.3-next.*')).to eq('v1.2.3-next.1' => released)
+    end
+
+    it 'commits the build-only change detached, leaving the checked-out branch where it was', :aggregate_failures do
+      prepare_tag(channel_release)
+      expect(command('rev-parse', 'master')).to eq(initial)
+      _output, _error, status = Open3.capture3('git', 'symbolic-ref', '-q', 'HEAD')
+      expect(status.exitstatus).to eq(1)
+      expect(git.parents(git.head)).to eq([initial])
+    end
+
+    it 'does not push again on a rerun and reuses the tagged release commit for the same tree', :aggregate_failures do
+      prepare_tag(channel_release)
+      released = git.head
+      git.push!(channel_release)
+      command('switch', '--detach', initial)
+      git.stage_changes! { File.write('version', 'release files') }
+      git.commit!(channel_release)
+      git.tag!(channel_release)
+      allow(Open3).to receive(:capture3).and_call_original
+      git.push!(channel_release)
+      expect(git.head).to eq(released)
+      expect(Open3).not_to have_received(:capture3).with('git', 'push', any_args)
+    end
+
+    it 'finds whether a build includes a commit, and refuses to push a version that is not of the channel', :aggregate_failures do
+      prepare_tag(channel_release)
+      expect([git.contains?(git.head, initial), git.contains?(initial, git.head)]).to eq([true, false])
+      expect { git.push!(release) }.to raise_error(ArgumentError, 'version 1.2.3 is not a next prerelease version')
+    end
+
+    it 'does not push the prerelease tag when the stable version was released meanwhile', :aggregate_failures do
+      prepare_tag(channel_release)
+      command('push', '--quiet', 'origin', "#{initial}:refs/tags/v1.2.3")
+      expect { git.push!(channel_release) }.to raise_error('Version 1.2.3 was released meanwhile as v1.2.3, so the v1.2.3-next.1 prerelease is stale and was not published')
+      expect(command('ls-remote', '--tags', 'origin', 'v1.2.3-next.1')).to eq('')
+    end
+
+    it 'fails clearly when another run pushed the same tag first, leaving it unchanged', :aggregate_failures do
+      prepare_tag(channel_release)
+      other = File.join(directory, 'other')
+      command('clone', '--quiet', remote, other)
+      Dir.chdir(other) do
+        command('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '--quiet', '--allow-empty', '-m', 'Other build')
+        command('tag', 'v1.2.3-next.1')
+        command('push', '--quiet', 'origin', 'v1.2.3-next.1')
+      end
+      taken = command('--git-dir', remote, 'rev-parse', 'v1.2.3-next.1')
+      expect { git.push!(channel_release) }.to raise_error(/Prerelease tag v1.2.3-next.1 already exists at another commit; another run took this number, so start a new run/)
+      expect(command('--git-dir', remote, 'rev-parse', 'v1.2.3-next.1')).to eq(taken)
+    end
+
+    it 'explains a rejected tag push' do
+      prepare_tag(channel_release)
+      allow(Open3).to receive(:capture3).and_call_original
+      allow(Open3).to receive(:capture3).with('git', 'push', 'origin', 'refs/tags/v1.2.3-next.1').and_return(['', '! [rejected] (already exists)', instance_double(Process::Status, success?: false)])
+      expect { git.push!(channel_release) }.to raise_error(/Pushing prerelease tag v1.2.3-next.1 was rejected; if another run created it meanwhile, start a new run. .*already exists/)
+    end
+
+    it 'fails when the source commit is no longer on the branch' do
+      prepare_tag(channel_release)
+      other = File.join(directory, 'other')
+      command('clone', '--quiet', remote, other)
+      Dir.chdir(other) do
+        command('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '--quiet', '--amend', '--allow-empty', '-m', 'Rewritten')
+        command('push', '--quiet', '--force', 'origin', 'master')
+      end
+      expect { git.push!(channel_release) }.to raise_error('The source commit is no longer on master; start a new prerelease')
+    end
+  end
+
+  context 'with release notes for the tag' do
+    def notes
+      "## What's Changed\r\n\n* Add a feature by @dev\n\n# Not a comment\n"
+    end
+
+    def tag_with_notes(value = notes)
+      git.stage_changes! { File.write('version', 'release files') }
+      git.commit!(release)
+      git.tag!(release, notes: value)
+    end
+
+    it 'annotates the tag with the notes after a release subject and reads them back exactly', :aggregate_failures do
+      tag_with_notes
+      expect(command('cat-file', '-t', 'v1.2.3')).to eq('tag')
+      expect(command('tag', '-l', '--format=%(contents)', 'v1.2.3')).to eq("Release 1.2.3.\n\n## What's Changed\n\n* Add a feature by @dev\n\n# Not a comment")
+      expect(git.release_notes('1.2.3')).to eq("## What's Changed\n\n* Add a feature by @dev\n\n# Not a comment")
+      expect(command('rev-parse', 'v1.2.3^{commit}')).to eq(git.head)
+    end
+
+    it 'reads the notes from a pushed tag in a fresh clone, and reuses the tag only with the same notes', :aggregate_failures do
+      tag_with_notes
+      git.push!(release)
+      command('tag', '-d', 'v1.2.3')
+      git.fetch!
+      expect(git.release_notes('1.2.3')).to eq("## What's Changed\n\n* Add a feature by @dev\n\n# Not a comment")
+      expect { git.tag!(release, notes: notes) }.not_to raise_error
+      expect { git.tag!(release, notes: 'Other notes.') }.to raise_error(RuntimeError, 'Release tag v1.2.3 keeps different release notes')
+    end
+
+    it 'finds no notes without a tag, on a lightweight tag, or under another message', :aggregate_failures do
+      expect(git.release_notes('1.2.3')).to be_nil
+      prepare_tag
+      expect(command('cat-file', '-t', 'v1.2.3')).to eq('commit')
+      expect(git.release_notes('1.2.3')).to be_nil
+      expect { git.tag!(release, notes: notes) }.to raise_error(RuntimeError, 'Release tag v1.2.3 keeps no release notes')
+      command('tag', '-f', '-a', '-m', 'Release 1.2.3.', 'v1.2.3')
+      expect(git.release_notes('1.2.3')).to be_nil
+      command('tag', '-f', '-a', '-m', "Version 1.2.3\n\nNotes", 'v1.2.3')
+      expect(git.release_notes('1.2.3')).to be_nil
+    end
+
+    it 'refuses to reuse a tag that keeps notes for a release without them' do
+      tag_with_notes
+      expect { git.tag!(release) }.to raise_error(RuntimeError, 'Release tag v1.2.3 keeps release notes, but this release has none to keep')
+    end
+
+    context 'when Git signs tags' do
+      include_context 'with trusted SSH signatures'
+
+      it 'reads the notes without the signature' do
+        command('config', 'tag.gpgSign', 'true')
+        tag_with_notes
+        expect(command('cat-file', 'tag', 'v1.2.3')).to include('-----BEGIN SSH SIGNATURE-----')
+        expect(git.release_notes('1.2.3')).to eq("## What's Changed\n\n* Add a feature by @dev\n\n# Not a comment")
+      end
+    end
+
+    it 'rejects empty notes before tagging' do
+      expect { tag_with_notes(" \n") }.to raise_error(ArgumentError, 'release notes for the tag must be a nonempty string')
+      expect(git.tag_commit('1.2.3')).to be_nil
+    end
+  end
+
   it 'reuses an immutable release commit only when repeated preparation produces its exact tree' do
     prepare_tag
     released = git.head
@@ -141,6 +459,23 @@ RSpec.describe RubyGemRelease::SourceControl::Git do
     command('commit', '--quiet', '-am', 'Conflicting release')
     expect { git.tag!(release) }.to raise_error(/tag already exists at another commit/)
     expect(command('rev-parse', 'v1.2.3')).to eq(released)
+  end
+
+  it 'reuses a pushed development commit for the next prerelease' do
+    candidate = release.with_version('1.3.0.rc1')
+    prepare_tag(candidate)
+    released = git.head
+    git.push!
+    next_release = candidate.with_next_version('1.3.0.rc2')
+    git.stage_changes! { File.write('version', '1.3.0.rc2') }
+    git.commit_next!(next_release)
+    iteration = git.head
+    git.push!
+    command('switch', '--detach', released)
+    resumed = described_class.new(branch: 'master', directory: directory)
+    resumed.stage_changes! { File.write('version', '1.3.0.rc2') }
+    resumed.commit_next!(next_release)
+    expect(resumed.head).to eq(iteration)
   end
 
   it 'reuses a pushed development commit only when the intended version and entire tree match' do
